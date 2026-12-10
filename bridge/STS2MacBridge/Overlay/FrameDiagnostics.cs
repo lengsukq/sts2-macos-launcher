@@ -21,6 +21,7 @@ namespace STS2MacBridge.Overlay
         private int _frames, _slow, _severe, _pauses;
         private double _maxMs, _totalMs;
         private readonly int[] _gc = new int[3];
+        private TimeSpan _gcPause = GC.GetTotalPauseDuration();
         private readonly Performance.Monitor[] _pipelineMonitors;
         private readonly double[] _pipelinePrevious;
 
@@ -108,6 +109,9 @@ namespace STS2MacBridge.Overlay
                 text.Append(CultureInfo.InvariantCulture, $" gc{i}={current - _gc[i]}");
                 _gc[i] = current;
             }
+            var pause = GC.GetTotalPauseDuration();
+            text.Append(CultureInfo.InvariantCulture, $" gcPauseMs={Math.Max(0, (pause - _gcPause).TotalMilliseconds):F2}");
+            _gcPause = pause;
             for (int i = 0; i < _pipelineMonitors.Length; i++)
             {
                 double current = ReadMonitor(_pipelineMonitors[i]);

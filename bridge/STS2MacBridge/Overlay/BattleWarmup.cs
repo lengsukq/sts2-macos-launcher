@@ -20,17 +20,7 @@ namespace STS2MacBridge.Overlay
         private const double StopSeconds = 75;
         private static BattleWarmup? _active;
         // These texture paths were observed as cache misses in actual combat logs.
-        private static readonly string[] CommonTextures =
-        {
-            "res://images/powers/vulnerable_power.png",
-            "res://images/powers/strength_power.png",
-            "res://images/packed/sprite_fonts/ironclad_energy_icon.png",
-            "res://images/powers/shrink_power.png",
-            "res://images/powers/territorial_power.png",
-            "res://images/powers/infested_power.png",
-            "res://images/powers/plating_power.png",
-            "res://images/powers/slippery_power.png"
-        };
+        private static readonly string[] CommonTextures = NativeAssetCache.HotPaths;
 
         private readonly SceneTree _tree;
         private readonly Queue<string> _paths = new(CommonTextures);
@@ -103,7 +93,7 @@ namespace STS2MacBridge.Overlay
                 }
                 // Do not start new work during a frame spike or while the game is unfocused.
                 if (elapsed < EarliestSeconds || frameMs > 22 || !DisplayServer.WindowIsFocused()
-                    || Input.IsAnythingPressed())
+                    || Input.IsAnythingPressed() || !NativeAssetCache.CanWarmup())
                 {
                     _stableFrames = 0;
                     return;
@@ -116,9 +106,9 @@ namespace STS2MacBridge.Overlay
                     Render(job);
                     return;
                 }
-                // Discover VFX after the two most frequently observed status textures,
-                // then prioritize those candidate scenes before the remaining icons.
-                if (!_discovered && _paths.Count <= CommonTextures.Length - 2)
+                // Prioritize all five repeatedly observed assets before
+                // spending idle frames on speculative rendering.
+                if (!_discovered && _paths.Count <= CommonTextures.Length - 5)
                 {
                     DiscoverEffectsStep();
                     return;
@@ -225,6 +215,8 @@ namespace STS2MacBridge.Overlay
         {
             _loads++;
             Console.WriteLine($"[STS2MacBridge][Warmup] loaded {path} in {loadMs:F0}ms");
+            NativeAssetCache.Accept(path, resource);
+            if (!NativeAssetCache.CanWarmup()) return;
             if (resource is Texture2D texture && Eligible(texture))
             {
                 _retainedTextures.Add(texture);

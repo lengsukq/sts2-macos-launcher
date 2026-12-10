@@ -198,6 +198,7 @@ namespace STS2MacBridge.Overlay
                     try { FrameDiagnostics.Install(tree); }
                     catch (Exception ex) { Console.Error.WriteLine("[STS2MacBridge][Perf] install failed: " + ex.Message); }
                 }
+                NativeAssetCache.Install();
                 if (OverlayBootstrap.BattleWarmupEnabled())
                 {
                     try { BattleWarmup.Install(tree); }
