@@ -127,13 +127,34 @@ public struct RuntimeStager: Sendable {
         paths: LauncherPaths,
         skipCodeSign: Bool = false
     ) throws -> StagingReport {
+        if configuration.selectedLaunchProfileID != nil {
+            guard let profile = configuration.activeLaunchProfile, profile.matches(windowsPayload),
+                  paths.isolatedProfileID == (profile.isolated ? profile.id : nil) else {
+                throw LauncherError(title: "启动配置与游戏包不匹配", detail: "配置、游戏指纹或隔离目录不一致。", recoverySuggestionText: "重新选择启动配置。")
+            }
+        }
+        if paths.isolatedProfileID != nil && !configuration.customArguments.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw LauncherError(title: "隔离配置不允许自定义启动参数", detail: "自定义参数可能覆盖游戏数据路径。", recoverySuggestionText: "清空自定义启动参数后再启动。")
+        }
+        if configuration.selectedLaunchProfileID != nil || configuration.selectedCompatibilityPackID != nil
+            || CompatibilityTarget.current.matches(windowsPayload) {
+            let actual = try FileHasher.sha256Hex(of: URL(fileURLWithPath: windowsPayload.sts2DllPath))
+            guard actual.caseInsensitiveCompare(windowsPayload.sts2DllSha256) == .orderedSame else {
+                throw LauncherError(title: "游戏包已发生变化", detail: "实际 sts2.dll SHA-256 与导入记录不一致。", recoverySuggestionText: "重新导入游戏包，避免用错兼容目标。")
+            }
+        }
         try paths.ensureDirectoriesExist()
         try validateBridgeRuntimeReady(bridgeRuntime)
+        let compatibilityRepository = CompatibilityPackRepository(paths: paths)
+        let chosenPack = try configuration.selectedCompatibilityPackID.flatMap {
+            try compatibilityRepository.matchingPack(id: $0, payload: windowsPayload)
+        }
 
         let fm = FileManager.default
         let tempParent = paths.stagedDirectory.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
         let tempAppBundle = tempParent.appendingPathComponent(GameConstants.appBundleName, isDirectory: true)
-        defer { try? fm.removeItem(at: tempParent) }
+        var preserveTempParent = false
+        defer { if !preserveTempParent { try? fm.removeItem(at: tempParent) } }
 
         // 1. Clone Godot 4.5.1 Mono template .app, rename release binary to SlayTheSpire2, write Info.plist
         try SystemCommandRunner.cloneOrCopyItem(
@@ -146,6 +167,13 @@ public struct RuntimeStager: Sendable {
         )
 
         var warnings: [String] = []
+        if let chosenPack {
+            warnings.append("兼容包：\(chosenPack.manifest.name) r\(chosenPack.manifest.revision) · \(chosenPack.id.prefix(12))")
+        } else if CompatibilityTarget.current.matches(windowsPayload) {
+            warnings.append("兼容目标：内置 v0.113.1（原始 DLL SHA-256 精确匹配）")
+        } else {
+            warnings.append("当前游戏没有精确匹配的已验证兼容目标；使用通用 Bridge 尝试启动，不代表已适配该版本。")
+        }
         if bridgeRuntime.fmodMode == "stub" {
             warnings.append("FMOD 当前为静音兜底模式 (stub)，游戏将可正常运行但无音频输出。")
         } else if bridgeRuntime.fmodMode != "full" {
@@ -182,7 +210,8 @@ public struct RuntimeStager: Sendable {
         // and explicitly keep shader & PSO pipeline caches enabled on macOS.
         try writePerformanceOverrideConfig(
             stagedResourcesDir: stagedResources,
-            stagedMacOSDir: stagedMacOS
+            stagedMacOSDir: stagedMacOS,
+            customUserDirectoryName: paths.godotCustomUserDirectoryName
         )
 
         // Resolve Steam backend plan before assembling .NET data directory and native dylibs
@@ -200,6 +229,18 @@ public struct RuntimeStager: Sendable {
             into: stagedDataDir
         )
         warnings.append(contentsOf: assemblyResult.warnings)
+        if let chosenPack {
+            guard assemblyResult.bridgeDllInjected else {
+                throw LauncherError(title: "兼容包无法加载", detail: "通用 Bridge Runtime 未就绪。", recoverySuggestionText: "先修复基础运行时。")
+            }
+            let target = stagedDataDir.appendingPathComponent(GameConstants.bridgeAssemblyFileName)
+            try chosenPack.bridge.write(to: target, options: .atomic)
+            guard try FileHasher.sha256Hex(of: target) == chosenPack.manifest.bridgeSHA256.lowercased() else {
+                throw LauncherError(title: "兼容包复制校验失败", detail: "合成目录中的 Bridge DLL 与签名清单不一致。", recoverySuggestionText: "重新合成游戏。")
+            }
+            let pdb = target.deletingPathExtension().appendingPathExtension("pdb")
+            if fm.fileExists(atPath: pdb.path) { try fm.removeItem(at: pdb) }
+        }
 
         // 4. Deploy GDExtensions (Spine, FMOD) & Native Stubs (Sentry, Steam) into Contents/Frameworks/ and res:// paths
         let nativeDeployResult = try deployGDExtensionsAndStubs(
@@ -269,9 +310,23 @@ public struct RuntimeStager: Sendable {
 
         // 8. Atomically swap staged .app into place
         if fm.fileExists(atPath: finalAppBundle.path) {
-            try fm.removeItem(at: finalAppBundle)
+            let previous = tempParent.appendingPathComponent("previous.app")
+            try fm.moveItem(at: finalAppBundle, to: previous)
+            do {
+                try fm.moveItem(at: tempAppBundle, to: finalAppBundle)
+            } catch {
+                // Preserve the old app even if publishing the new stage fails.
+                do { try fm.moveItem(at: previous, to: finalAppBundle) }
+                catch {
+                    // Avoid defer removing the last usable stage.
+                    preserveTempParent = true
+                    throw LauncherError(title: "合成替换失败", detail: "旧合成游戏已保留于 \(previous.path)。", recoverySuggestionText: "请从该目录恢复旧合成游戏后重试。")
+                }
+                throw error
+            }
+        } else {
+            try fm.moveItem(at: tempAppBundle, to: finalAppBundle)
         }
-        try fm.moveItem(at: tempAppBundle, to: finalAppBundle)
 
         return report
     }
@@ -1071,9 +1126,10 @@ public struct RuntimeStager: Sendable {
 
     private func writePerformanceOverrideConfig(
         stagedResourcesDir: URL,
-        stagedMacOSDir: URL
+        stagedMacOSDir: URL,
+        customUserDirectoryName: String?
     ) throws {
-        let overrideText = """
+        var overrideText = """
         [debug]
 
         settings/gdscript/always_track_call_stacks=false
@@ -1084,6 +1140,9 @@ public struct RuntimeStager: Sendable {
         shader_compiler/shader_cache/compress=true
         rendering_device/pipeline_cache/enable=true
         """ + "\n"
+        if let name = customUserDirectoryName {
+            overrideText += "\n[application]\nconfig/use_custom_user_dir=true\nconfig/custom_user_dir_name=\"\(name)\"\n"
+        }
         let data = Data(overrideText.utf8)
         try data.write(to: stagedResourcesDir.appendingPathComponent("override.cfg"), options: .atomic)
         try data.write(to: stagedMacOSDir.appendingPathComponent("override.cfg"), options: .atomic)
@@ -1150,6 +1209,10 @@ public struct RuntimeStager: Sendable {
         let fm = FileManager.default
         let markerFileName = ".sts2_launcher_managed"
         let legacyOrderFileName = "sts2_launcher_mod_order.json"
+        // Native ModManager must encounter its bundle mods directory even when
+        // the user chooses user-data-only deployment. The bridge scans the
+        // extra directory during this native discovery phase, not afterward.
+        try fm.createDirectory(at: stagedMacOSDir.appendingPathComponent(GameConstants.modsFolderName, isDirectory: true), withIntermediateDirectories: true)
 
         for destinationModsDir in targetDirs {
             try fm.createDirectory(at: destinationModsDir, withIntermediateDirectories: true)
@@ -1176,6 +1239,9 @@ public struct RuntimeStager: Sendable {
 
             for mod in mods {
                 let targetModDir = destinationModsDir.appendingPathComponent(mod.folderName, isDirectory: true)
+                guard !fm.fileExists(atPath: targetModDir.path) else {
+                    throw LauncherError(title: "Mod 部署目录冲突", detail: targetModDir.path, recoverySuggestionText: "存在非启动器管理的同名目录，请手动确认后移走或重命名，避免覆盖原文件。")
+                }
                 try SystemCommandRunner.cloneOrCopyItem(
                     from: URL(fileURLWithPath: mod.folderPath),
                     to: targetModDir

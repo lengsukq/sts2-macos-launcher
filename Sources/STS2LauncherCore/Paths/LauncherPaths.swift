@@ -36,15 +36,43 @@ public struct LauncherPaths: Sendable, Equatable {
     public let baseDirectory: URL
     public let gameUserDataDirectory: URL
     public let bundledBridgeRuntimeDirectory: URL?
+    public let isolatedProfileID: UUID?
 
     public init(
         baseDirectory: URL = LauncherPaths.defaultBaseDirectory(),
         gameUserDataDirectory: URL = LauncherPaths.defaultGameUserDataDirectory(),
-        bundledBridgeRuntimeDirectory: URL? = LauncherPaths.defaultBundledBridgeRuntimeDirectory()
+        bundledBridgeRuntimeDirectory: URL? = LauncherPaths.defaultBundledBridgeRuntimeDirectory(),
+        isolatedProfileID: UUID? = nil
     ) {
         self.baseDirectory = baseDirectory
         self.gameUserDataDirectory = gameUserDataDirectory
         self.bundledBridgeRuntimeDirectory = bundledBridgeRuntimeDirectory
+        self.isolatedProfileID = isolatedProfileID
+    }
+
+    public func scoped(to profile: GameLaunchProfile?) -> LauncherPaths {
+        guard let profile, profile.isolated else { return self }
+        let name = "SlayTheSpire2-STS2-" + profile.id.uuidString.lowercased()
+        return LauncherPaths(
+            baseDirectory: baseDirectory,
+            gameUserDataDirectory: gameUserDataDirectory.deletingLastPathComponent().appendingPathComponent(name, isDirectory: true),
+            bundledBridgeRuntimeDirectory: bundledBridgeRuntimeDirectory,
+            isolatedProfileID: profile.id
+        )
+    }
+
+    public var godotCustomUserDirectoryName: String? {
+        isolatedProfileID.map { "SlayTheSpire2-STS2-" + $0.uuidString.lowercased() }
+    }
+
+    public var profileStorageDirectory: URL {
+        guard let id = isolatedProfileID else { return baseDirectory }
+        return baseDirectory.appendingPathComponent("profiles", isDirectory: true)
+            .appendingPathComponent(id.uuidString.lowercased(), isDirectory: true)
+    }
+
+    public var compatibilityPacksDirectory: URL {
+        baseDirectory.appendingPathComponent("compatibility-packs", isDirectory: true)
     }
 
     public static func defaultBundledBridgeRuntimeDirectory() -> URL? {
@@ -92,15 +120,15 @@ public struct LauncherPaths: Sendable, Equatable {
     }
 
     public var modsLibraryDirectory: URL {
-        baseDirectory.appendingPathComponent("mods-library", isDirectory: true)
+        profileStorageDirectory.appendingPathComponent("mods-library", isDirectory: true)
     }
 
     public var modsConfigFile: URL {
-        baseDirectory.appendingPathComponent("mods-config.json")
+        profileStorageDirectory.appendingPathComponent("mods-config.json")
     }
 
     public var stagedDirectory: URL {
-        baseDirectory.appendingPathComponent("staged", isDirectory: true)
+        profileStorageDirectory.appendingPathComponent("staged", isDirectory: true)
     }
 
     public var stagedAppBundle: URL {
@@ -108,11 +136,11 @@ public struct LauncherPaths: Sendable, Equatable {
     }
 
     public var snapshotsDirectory: URL {
-        baseDirectory.appendingPathComponent("snapshots", isDirectory: true)
+        profileStorageDirectory.appendingPathComponent("snapshots", isDirectory: true)
     }
 
     public var logsDirectory: URL {
-        baseDirectory.appendingPathComponent("logs", isDirectory: true)
+        profileStorageDirectory.appendingPathComponent("logs", isDirectory: true)
     }
 
     public var gameUserModsDirectory: URL {
@@ -121,6 +149,20 @@ public struct LauncherPaths: Sendable, Equatable {
 
     public func ensureDirectoriesExist() throws {
         let fm = FileManager.default
+        if isolatedProfileID != nil {
+            let isolatedDirectories = [
+                baseDirectory.appendingPathComponent("profiles", isDirectory: true),
+                profileStorageDirectory, gameUserDataDirectory, gameUserModsDirectory,
+                modsLibraryDirectory, stagedDirectory, snapshotsDirectory, logsDirectory
+            ]
+            for directory in isolatedDirectories {
+                let values = try? directory.resourceValues(forKeys: [.isSymbolicLinkKey])
+                guard values?.isSymbolicLink != true else {
+                    throw LauncherError(title: "隔离目录不安全", detail: "目录是符号链接：\(directory.path)", recoverySuggestionText: "移除符号链接并恢复独立目录后重试。")
+                }
+                try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+        }
         let directories = [
             baseDirectory,
             bridgeRuntimeDirectory,

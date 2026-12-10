@@ -15,6 +15,8 @@ namespace STS2MacBridge.Patches
     {
         private const string HarmonyId = "io.github.lengsukq.sts2macbridge";
         private const string EnvModsDir = "STS2_BRIDGE_MODS_DIR";
+        private const string EnvNativeModsDir = "STS2_BRIDGE_NATIVE_MODS_DIR";
+        private static int _extraModsScanned;
 
         private const string TypeSentryService = "MegaCrit.Sts2.Core.Debug.SentryService";
         private const string TypePrefsSave = "MegaCrit.Sts2.Core.Saves.PrefsSave";
@@ -49,6 +51,7 @@ namespace STS2MacBridge.Patches
             TestSteamSkipBridge.RegisterIfConfigured(harmony, sts2Assembly);
             SteamKitPlatformBridge.RegisterIfConfigured(harmony, sts2Assembly);
             OverlayBootstrap.RegisterLifecycleHook(harmony, sts2Assembly);
+            SaveUnlockBridge.RegisterIfRequested(harmony, sts2Assembly);
 
             Console.WriteLine("[STS2MacBridge] Harmony patch installation complete.");
             Console.Out.Flush();
@@ -64,6 +67,13 @@ namespace STS2MacBridge.Patches
                     Console.WriteLine("[STS2MacBridge] SentryService.Initialize not found; skipping patch.");
                     return;
                 }
+                MethodInfo? discover = FindMethod(sts2Assembly, TypeModManager, "ReadModsInDirRecursive");
+                if (discover is null)
+                {
+                    Console.Error.WriteLine("[STS2MacBridge][Mods] Native discovery method not found.");
+                    return;
+                }
+                harmony.Patch(discover, postfix: new HarmonyMethod(RequirePatchMethod(nameof(ModDiscoveryPostfix))));
 
                 MethodInfo prefix = RequirePatchMethod(nameof(SkipVoidMethodPrefix));
                 harmony.Patch(target, prefix: new HarmonyMethod(prefix));
@@ -205,7 +215,7 @@ namespace STS2MacBridge.Patches
 
         private static void ModManagerInitializeSyncPostfix(object? __0, object? __1)
         {
-            ScanAndLoadExtraMods(__0, __1);
+            ReportModStates();
         }
 
         private static async Task AppendExtraModsAfterInitializeAsync(
@@ -215,89 +225,56 @@ namespace STS2MacBridge.Patches
         {
             // Preserve caller synchronization context so Godot main-thread mod APIs execute safely.
             await originalTask;
-            ScanAndLoadExtraMods(fileIo, settings);
+            ReportModStates();
         }
 
-        private static void ScanAndLoadExtraMods(object? fileIo, object? settings)
+        private static void ModDiscoveryPostfix(string __0)
         {
-            string? extraModsDir = Environment.GetEnvironmentVariable(EnvModsDir);
-            if (string.IsNullOrWhiteSpace(extraModsDir) || !Directory.Exists(extraModsDir))
-            {
-                return;
-            }
-
-            Assembly? sts2Assembly = _sts2Assembly;
-            if (sts2Assembly is null)
-            {
-                return;
-            }
-
+            // v0.113.1 refuses TryLoadMod after State becomes Initialized.
+            // Extend discovery before the original manager sorts, checks consent
+            // and dependencies, and loads the discovered mods.
             try
             {
-                Type? modManagerType = FindType(sts2Assembly, TypeModManager);
-                Type? modType = FindType(sts2Assembly, TypeMod);
-                Type? modSourceType = FindType(sts2Assembly, TypeModSource);
-                if (modManagerType is null || modType is null || modSourceType is null)
-                {
-                    Console.Error.WriteLine("[STS2MacBridge] ModManager reflection types missing; cannot scan extra mods.");
+                var native = Environment.GetEnvironmentVariable(EnvNativeModsDir);
+                var extra = Environment.GetEnvironmentVariable(EnvModsDir);
+                if (string.IsNullOrEmpty(native) || string.IsNullOrEmpty(extra) ||
+                    Path.GetFullPath(__0) != Path.GetFullPath(native) ||
+                    Path.GetFullPath(extra) == Path.GetFullPath(native) ||
+                    !Directory.Exists(extra) || Interlocked.Exchange(ref _extraModsScanned, 1) != 0)
                     return;
-                }
-
-                PropertyInfo? stateProp = modManagerType.GetProperty("State", AnyMember);
-                object? currentState = stateProp?.GetValue(null);
-                if (string.Equals(currentState?.ToString(), "Skipped", StringComparison.Ordinal))
-                {
-                    Console.WriteLine("[STS2MacBridge] ModManager state is Skipped (e.g. --nomods); skipping extra mods dir.");
-                    return;
-                }
-
-                FieldInfo? modsField = modManagerType.GetField("_mods", AnyMember);
-                MethodInfo? readDirMethod = modManagerType.GetMethod("ReadModsInDirRecursive", AnyMember);
-                MethodInfo? tryLoadModMethod = modManagerType.GetMethod("TryLoadMod", AnyMember);
-                if (modsField?.GetValue(null) is not IList modsList || readDirMethod is null || tryLoadModMethod is null)
-                {
-                    Console.Error.WriteLine("[STS2MacBridge] ModManager internals missing; cannot scan extra mods.");
-                    return;
-                }
-
-                HashSet<string> existingKeys = CollectModKeys(modsList);
-                int countBeforeScan = modsList.Count;
-
-                object modsDirectoryEnum = Enum.Parse(modSourceType, "ModsDirectory");
-                Type listOfModType = typeof(List<>).MakeGenericType(modType);
-                object? discoveredList = Activator.CreateInstance(listOfModType);
-
-                readDirMethod.Invoke(null, [extraModsDir, modsDirectoryEnum, discoveredList]);
-
-                List<object> uniqueNewMods = DeduplicateNewMods(modsList, countBeforeScan, existingKeys);
-                if (uniqueNewMods.Count == 0)
-                {
-                    Console.WriteLine($"[STS2MacBridge] Extra mods dir '{extraModsDir}' scanned (0 new mods).");
-                    return;
-                }
-
-                InvokeOptionalModPreparation(modManagerType, settings);
-
-                int loadedCount = 0;
-                foreach (object mod in uniqueNewMods)
-                {
-                    if (!ShouldLoadDiscoveredMod(mod))
-                    {
-                        continue;
-                    }
-
-                    tryLoadModMethod.Invoke(null, [mod]);
-                    loadedCount++;
-                }
-
-                FinalizeModManagerState(sts2Assembly, modManagerType, stateProp, fileIo);
-                Console.WriteLine(
-                    $"[STS2MacBridge] Scanned {EnvModsDir}='{extraModsDir}': loaded {loadedCount} new mod(s) (total {modsList.Count}).");
+                var manager = FindType(_sts2Assembly!, TypeModManager)!;
+                var source = FindType(_sts2Assembly!, TypeModSource)!;
+                var mods = manager.GetField("_mods", AnyMember)?.GetValue(null) as IList
+                    ?? throw new MissingFieldException("_mods");
+                var read = manager.GetMethod("ReadModsInDirRecursive", AnyMember)
+                    ?? throw new MissingMethodException("ReadModsInDirRecursive");
+                var keys = CollectModKeys(mods);
+                int count = mods.Count;
+                read.Invoke(null, new object?[] { extra, Enum.Parse(source, "ModsDirectory"), null });
+                var added = DeduplicateNewMods(mods, count, keys);
+                Console.WriteLine($"[STS2MacBridge][Mods] Discovered {added.Count} extra mod(s) before native loading.");
             }
-            catch (Exception ex)
+            catch (Exception ex) { Console.Error.WriteLine("[STS2MacBridge][Mods] Extra discovery failed: " + ex.Message); }
+        }
+
+        private static void ReportModStates()
+        {
+            try
             {
-                Console.Error.WriteLine($"[STS2MacBridge] Failed scanning {EnvModsDir}='{extraModsDir}': {ex}");
+                var manager = FindType(_sts2Assembly!, TypeModManager);
+                if (manager?.GetField("_mods", AnyMember)?.GetValue(null) is not IList mods) return;
+                foreach (object? mod in mods)
+                {
+                    if (mod == null) continue;
+                    var manifest = mod.GetType().GetField("manifest", AnyMember)?.GetValue(mod);
+                    var id = manifest?.GetType().GetField("id", AnyMember)?.GetValue(manifest) as string;
+                    var state = mod.GetType().GetField("state", AnyMember)?.GetValue(mod)?.ToString();
+                    if (!string.IsNullOrEmpty(id) && !string.IsNullOrEmpty(state))
+                        Console.WriteLine("[STS2MacBridge][ModState] " + System.Text.Json.JsonSerializer.Serialize(new { id, state }));
+                }
+                Console.WriteLine("[STS2MacBridge][Mods] scan complete");
             }
+            catch (Exception ex) { Console.Error.WriteLine("[STS2MacBridge][Mods] State report failed: " + ex.Message); }
         }
 
         private static HashSet<string> CollectModKeys(IList modsList)
@@ -389,62 +366,6 @@ namespace STS2MacBridge.Patches
             }
 
             return keys;
-        }
-
-        private static void InvokeOptionalModPreparation(Type modManagerType, object? settings)
-        {
-            if (settings is not null)
-            {
-                modManagerType.GetMethod("RemoveDisabledMods", AnyMember)?.Invoke(null, null);
-            }
-
-            MethodInfo? sortMethod = modManagerType.GetMethod("SortModList", AnyMember);
-            if (sortMethod is null)
-            {
-                return;
-            }
-
-            object? manualOrdering = settings?.GetType().GetProperty("ModList", AnyMember)?.GetValue(settings);
-            ParameterInfo[] parameters = sortMethod.GetParameters();
-            if (parameters.Length == 1)
-            {
-                object? arg = manualOrdering ?? Activator.CreateInstance(parameters[0].ParameterType);
-                sortMethod.Invoke(null, [arg]);
-            }
-        }
-
-        private static bool ShouldLoadDiscoveredMod(object mod)
-        {
-            object? state = mod.GetType().GetField("state", AnyMember)?.GetValue(mod);
-            string? stateName = state?.ToString();
-            return !string.Equals(stateName, "Loaded", StringComparison.Ordinal)
-                && !string.Equals(stateName, "Disabled", StringComparison.Ordinal)
-                && !string.Equals(stateName, "DisabledDuplicate", StringComparison.Ordinal);
-        }
-
-        private static void FinalizeModManagerState(
-            Assembly sts2Assembly,
-            Type modManagerType,
-            PropertyInfo? stateProp,
-            object? fileIo)
-        {
-            Type? stateEnumType = FindType(sts2Assembly, TypeModManagerState);
-            if (stateProp is not null && stateEnumType is not null)
-            {
-                stateProp.SetValue(null, Enum.Parse(stateEnumType, "Initialized"));
-            }
-
-            if (fileIo is null)
-            {
-                return;
-            }
-
-            bool isModded = modManagerType.GetMethod("IsRunningModded", AnyMember)?.Invoke(null, null) is true;
-            bool alreadyCopied = modManagerType.GetProperty("UnmoddedSavesWereCopied", AnyMember)?.GetValue(null) is true;
-            if (isModded && !alreadyCopied)
-            {
-                modManagerType.GetMethod("CopyUnmoddedSaveFilesIfNeeded", AnyMember)?.Invoke(null, [fileIo]);
-            }
         }
 
         private static string BuildMacSystemInfoSummary()

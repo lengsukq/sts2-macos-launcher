@@ -132,9 +132,14 @@ public final class GameProcessRunner: @unchecked Sendable {
         stagedReport: StagingReport,
         configuration: LaunchConfiguration,
         paths: LauncherPaths,
-        steamAuthSessionFilePath: String? = nil
+        steamAuthSessionFilePath: String? = nil,
+        unlockRequestPath: String? = nil
     ) -> [String: String] {
         var environment = baseEnvironment
+        environment.removeValue(forKey: "STS2_BRIDGE_UNLOCK_REQUEST")
+        if let unlockRequestPath {
+            environment["STS2_BRIDGE_UNLOCK_REQUEST"] = unlockRequestPath
+        }
         let fm = FileManager.default
         let stagedAppURL = URL(fileURLWithPath: stagedReport.stagedAppPath)
         let stagedDataDir = stagedAppURL
@@ -175,6 +180,9 @@ public final class GameProcessRunner: @unchecked Sendable {
         }
 
         if configuration.enableMods {
+            environment["STS2_BRIDGE_NATIVE_MODS_DIR"] = stagedAppURL
+                .appendingPathComponent("Contents/MacOS", isDirectory: true)
+                .appendingPathComponent(GameConstants.modsFolderName, isDirectory: true).path
             let modsDir: URL
             switch configuration.modDeployTarget {
             case .bundleOnly:
@@ -187,6 +195,7 @@ public final class GameProcessRunner: @unchecked Sendable {
             environment["STS2_BRIDGE_MODS_DIR"] = modsDir.path
         } else {
             environment.removeValue(forKey: "STS2_BRIDGE_MODS_DIR")
+            environment.removeValue(forKey: "STS2_BRIDGE_NATIVE_MODS_DIR")
         }
 
         if configuration.disableDotNetWriteXorExecute {
@@ -218,6 +227,7 @@ public final class GameProcessRunner: @unchecked Sendable {
         stagedReport: StagingReport,
         configuration: LaunchConfiguration,
         paths: LauncherPaths,
+        unlockRequestPath: String? = nil,
         onLogBatch: @escaping @Sendable ([LogEntry]) -> Void
     ) async throws -> GameSessionResult {
         try paths.ensureDirectoriesExist()
@@ -282,7 +292,8 @@ public final class GameProcessRunner: @unchecked Sendable {
             stagedReport: stagedReport,
             configuration: configuration,
             paths: paths,
-            steamAuthSessionFilePath: ephemeralSteamAuthURL?.path
+            steamAuthSessionFilePath: ephemeralSteamAuthURL?.path,
+            unlockRequestPath: unlockRequestPath
         )
         process.environment = environment
 

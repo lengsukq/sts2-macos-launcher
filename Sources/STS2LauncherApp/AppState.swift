@@ -15,7 +15,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable {
     public var title: String {
         switch self {
         case .dashboard: return "概览与启动"
-        case .payloads: return "游戏包与运行时"
+        case .payloads: return "版本管理与运行时"
         case .mods: return "Mod 管理"
         case .saves: return "存档与快照"
         case .logs: return "日志与诊断"
@@ -41,6 +41,7 @@ public final class AppState {
     public var bridgeRuntime: BridgeRuntimeInfo?
     public var mods: [ModItem] = []
     public var modIssues: [ModValidationIssue] = []
+    public var modRuntimeStates: [String: String] = [:]
     public var saveSlots: [SaveAccountSlot] = []
     public var saveSnapshots: [SaveSnapshot] = []
     public var logs: [LogEntry] = []
@@ -70,8 +71,12 @@ public final class AppState {
     public var steamMobileConfirmMessage: String?
     public var steamAuthErrorText: String?
     public var isVerifyingSteamOwnership: Bool = false
+    public var compatibilityPacks: [InstalledCompatibilityPack] = []
+    public var trustedCompatibilityKeyFingerprint: String?
+    public var isCheckingCompatibilityPack = false
 
-    public let paths: LauncherPaths
+    private let sharedPaths: LauncherPaths
+    public var paths: LauncherPaths { sharedPaths.scoped(to: configuration.activeLaunchProfile) }
     private let configStore: ConfigStore
     private let windowsInspector = WindowsPayloadInspector()
     private let bridgeInspector = BridgeRuntimeInspector()
@@ -79,18 +84,16 @@ public final class AppState {
     private let steamAuthService = SteamAuthService()
     private let steamKeychain = SteamKeychainStore()
     private let stager = RuntimeStager()
-    private let modRepository: ModRepository
-    private let saveManager: SaveManager
+    private var modRepository: ModRepository { ModRepository(paths: paths) }
+    private var saveManager: SaveManager { SaveManager(paths: paths) }
     private let diagnostics = CrashDiagnostics()
     private let processRunner = GameProcessRunner()
     private var activeSteamAuthHandle: SteamAuthSessionHandle?
     private var activeSteamAuthTask: Task<Void, Never>?
 
     public init(paths: LauncherPaths = LauncherPaths()) {
-        self.paths = paths
+        self.sharedPaths = paths
         self.configStore = ConfigStore(paths: paths)
-        self.modRepository = ModRepository(paths: paths)
-        self.saveManager = SaveManager(paths: paths)
         reloadAll()
     }
 
@@ -159,10 +162,7 @@ public final class AppState {
     public var canLaunchGame: Bool {
         selectedPayload != nil
             && (bridgeRuntime?.isLaunchReady == true)
-            && !isDownloadingExtensions
-            && !isBuildingBridgeRuntime
-            && !isStaging
-            && !isGameRunning
+            && canChangeLaunchProfile
     }
 
     public var hasNativeSteamApiReady: Bool {
@@ -220,19 +220,25 @@ public final class AppState {
     }
 
     public func reloadAll() {
+        guard canChangeLaunchProfile else { return }
         do {
             try paths.ensureDirectoriesExist()
             configuration = try configStore.load()
+            reloadCompatibilityPacks()
             refreshBridgeRuntime()
             reloadMods()
             reloadSaves()
         } catch {
+            mods = []
+            modIssues = []
+            modRuntimeStates = [:]
             presentError(error)
         }
     }
 
     public func persistConfiguration() {
         do {
+            configuration.captureActiveProfile()
             try configStore.save(configuration)
         } catch {
             presentError(error)
@@ -438,6 +444,7 @@ public final class AppState {
     }
 
     public func importWindowsPayload(from url: URL, copyIntoStore: Bool) {
+        guard canChangeLaunchProfile else { return }
         isImporting = true
         statusBanner = "正在检验并导入 \(url.lastPathComponent)…"
         let paths = self.paths
@@ -466,14 +473,30 @@ public final class AppState {
     }
 
     public func selectPayload(id: String) {
+        guard canChangeLaunchProfile else { return }
+        if configuration.selectedLaunchProfileID != nil {
+            switchLaunchProfile(to: nil)
+            guard configuration.selectedLaunchProfileID == nil else { return }
+        }
         configuration.selectedPayloadID = id
+        configuration.selectedCompatibilityPackID = nil
         persistConfiguration()
     }
 
     public func removePayload(_ payload: WindowsPayloadInfo) {
+        guard canChangeLaunchProfile else { return }
+        guard !configuration.launchProfiles.contains(where: { $0.payloadID == payload.id }) else {
+            statusBanner = "该游戏包仍被启动配置引用，请先移除相关配置。"
+            return
+        }
         configuration.payloads.removeAll(where: { $0.id == payload.id })
         if configuration.selectedPayloadID == payload.id {
             configuration.selectedPayloadID = configuration.payloads.first?.id
+            configuration.selectedCompatibilityPackID = nil
+        }
+        if configuration.sharedPayloadID == payload.id {
+            configuration.sharedPayloadID = nil
+            configuration.sharedProfileOptions?.selectedCompatibilityPackID = nil
         }
         persistConfiguration()
         statusBanner = "已从列表移除 \(payload.displayName)（未删除你外部原目录文件）。"
@@ -483,6 +506,8 @@ public final class AppState {
         do {
             mods = try modRepository.loadMods()
             modIssues = modRepository.validate(mods: mods)
+            let ids = Set(mods.map(\.id))
+            modRuntimeStates = modRuntimeStates.filter { ids.contains($0.key) }
         } catch {
             presentError(error)
         }
@@ -501,6 +526,7 @@ public final class AppState {
     public func setModEnabled(_ modID: String, enabled: Bool) {
         guard let idx = mods.firstIndex(where: { $0.id == modID }) else { return }
         mods[idx].isEnabled = enabled
+        modRuntimeStates.removeValue(forKey: modID)
         saveModOrderAndRevalidate()
     }
 
@@ -532,6 +558,7 @@ public final class AppState {
     }
 
     public func createSaveSnapshot(slot: SaveAccountSlot, bucket: SaveBucket, note: String) {
+        guard !isGameRunning && !isStaging else { return }
         do {
             let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
             let snap = try saveManager.createSnapshot(
@@ -547,6 +574,7 @@ public final class AppState {
     }
 
     public func transferSaves(slot: SaveAccountSlot, from source: SaveBucket, to target: SaveBucket) {
+        guard !isGameRunning && !isStaging else { return }
         do {
             let backup = try saveManager.transfer(slot: slot, from: source, to: target)
             reloadSaves()
@@ -557,6 +585,7 @@ public final class AppState {
     }
 
     public func restoreSnapshot(_ snapshot: SaveSnapshot) {
+        guard !isGameRunning && !isStaging else { return }
         guard let slot = saveSlots.first(where: { $0.id == snapshot.accountSlotID }) else {
             activeError = LauncherError(
                 title: "未找到对应账号槽位",
@@ -574,7 +603,55 @@ public final class AppState {
         }
     }
 
+    public func deleteSnapshot(_ snapshot: SaveSnapshot) {
+        guard !isGameRunning && !isStaging else {
+            statusBanner = "请先退出游戏再删除快照。"
+            return
+        }
+        do {
+            try saveManager.deleteSnapshot(snapshot)
+            reloadSaves()
+            statusBanner = "已删除快照 \(snapshot.id)，当前游戏存档未改变。"
+        } catch {
+            reloadSaves()
+            presentError(error)
+        }
+    }
+
     public func launchGame() {
+        launchGame(unlock: nil)
+    }
+
+    public func unlockSave(account: SaveAccountSlot, bucket: SaveBucket, profile: Int, items: Set<SaveUnlockItem>) {
+        guard canLaunchGame, let payload = selectedPayload else { return }
+        guard configuration.selectedCompatibilityPackID == nil || configuration.selectedCompatibilityPackID == CompatibilityTarget.current.id else {
+            statusBanner = "存档解锁工具需要内置 Bridge，请先恢复内置兼容包。"
+            return
+        }
+        // A separate externally launched game could still hold the target save.
+        guard !hasExternalGameProcess else {
+            statusBanner = "请先退出所有正在运行的 STS2 游戏。"
+            return
+        }
+        do {
+            let operation = try SaveUnlockOperation.prepare(paths: paths, account: account, bucket: bucket,
+                profile: profile, items: items, payload: payload)
+            reloadSaves()
+            launchGame(unlock: operation)
+        } catch { presentError(error) }
+    }
+
+    private var hasExternalGameProcess: Bool {
+        NSWorkspace.shared.runningApplications.contains(where: {
+            $0.bundleIdentifier == GameConstants.stagedBundleIdentifier ||
+            $0.executableURL?.lastPathComponent == GameConstants.stagedExecutableName
+        })
+    }
+
+    private func launchGame(unlock: SaveUnlockOperation?) {
+        var handedOffUnlock = false
+        defer { if !handedOffUnlock { unlock?.cleanup() } }
+        guard canChangeLaunchProfile else { return }
         guard !isBuildingBridgeRuntime && !isDownloadingExtensions else {
             statusBanner = isDownloadingExtensions
                 ? "正在下载官方 Spine & FMOD 扩展，请等待完成后再启动游戏。"
@@ -601,8 +678,19 @@ public final class AppState {
             return
         }
 
+        if configuration.selectedCompatibilityPackID == nil && !CompatibilityTarget.current.matches(payload) {
+            let alert = NSAlert()
+            alert.messageText = "没有精确匹配的兼容目标"
+            alert.informativeText = "这个游戏版本或 DLL 指纹尚未验证。建议使用匹配的兼容包；继续只会使用通用 Bridge，可能无法启动。"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "尝试启动")
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+        }
+
         isStaging = true
         logs = []
+        modRuntimeStates = [:]
         diagnosticFindings = []
         lastExitCode = nil
         statusBanner = "正在合成自建桥接运行沙盒…"
@@ -613,8 +701,10 @@ public final class AppState {
         let stager = self.stager
         let runner = self.processRunner
         let diagnostics = self.diagnostics
+        handedOffUnlock = true
 
         Task {
+            defer { unlock?.cleanup() }
             do {
                 let report = try await Task.detached(priority: .userInitiated) {
                     try stager.stage(
@@ -630,6 +720,9 @@ public final class AppState {
                 self.isStaging = false
                 self.isGameRunning = true
                 self.statusBanner = "合成完成，游戏运行中…"
+                if unlock != nil {
+                    self.statusBanner = "正在生成解锁候选存档，请在主菜单正常退出游戏后应用结果。"
+                }
                 let steamLabel: String
                 if report.steamVerificationSkipped {
                     steamLabel = "测试模式：已跳过 Steam 验证"
@@ -657,12 +750,16 @@ public final class AppState {
 
                 let batcher = PendingLogBatcher { batch in
                     self.appendLogBatch(batch)
+                    if unlock != nil && batch.contains(where: { $0.message.contains("[STS2MacBridge][Unlock] candidate ready") }) {
+                        self.statusBanner = "解锁结果已生成。请不要开始或继续冒险，正常退出游戏后自动应用。"
+                    }
                 }
 
                 let session = try await runner.launch(
                     stagedReport: report,
                     configuration: currentConfig,
                     paths: currentPaths,
+                    unlockRequestPath: unlock?.requestURL.path,
                     onLogBatch: { batch in
                         batcher.enqueue(contentsOf: batch)
                     }
@@ -680,6 +777,20 @@ public final class AppState {
                 self.statusBanner = session.exitCode == 0
                     ? "游戏已正常退出。"
                     : "游戏异常退出（退出码 \(session.exitCode)），请查看“日志与诊断”。"
+                if let unlock {
+                    if session.exitCode == 0 {
+                        guard !self.hasExternalGameProcess else {
+                            self.statusBanner = "检测到其他 STS2 游戏进程，未应用解锁结果；原备份已保留。"
+                            return
+                        }
+                        try unlock.complete(paths: currentPaths)
+                        self.reloadSaves()
+                        self.selectedSection = .saves
+                        self.statusBanner = "存档解锁已应用。安全快照：\(unlock.snapshot.id)"
+                    } else {
+                        self.statusBanner = "游戏异常退出，未应用解锁结果；原备份已保留。"
+                    }
+                }
                 if session.exitCode != 0 {
                     self.selectedSection = .logs
                 }
@@ -1005,8 +1116,156 @@ public final class AppState {
         } else {
             configuration.payloads.insert(info, at: 0)
         }
-        configuration.selectedPayloadID = info.id
+        if configuration.selectedLaunchProfileID == nil {
+            configuration.selectedPayloadID = info.id
+            configuration.selectedCompatibilityPackID = nil
+        }
         persistConfiguration()
+    }
+
+    public var canChangeLaunchProfile: Bool {
+        !isGameRunning && !isStaging && !isImporting && !isDownloadingExtensions
+            && !isBuildingBridgeRuntime && !isSteamAuthInProgress
+            && !isDownloadingAuthDeps && !isVerifyingSteamOwnership && !isCheckingCompatibilityPack
+    }
+
+    public func profileDataURL(_ profile: GameLaunchProfile) -> URL {
+        sharedPaths.scoped(to: profile).gameUserDataDirectory
+    }
+
+    private var compatibilityRepository: CompatibilityPackRepository {
+        CompatibilityPackRepository(paths: sharedPaths)
+    }
+
+    public func reloadCompatibilityPacks() {
+        compatibilityPacks = compatibilityRepository.list()
+        trustedCompatibilityKeyFingerprint = compatibilityRepository.trustedKeyFingerprint
+    }
+
+    public func trustCompatibilityPublicKey(url: URL) {
+        guard canChangeLaunchProfile else { return }
+        do {
+            let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            guard values.isRegularFile == true, values.fileSize == 32 else {
+                throw LauncherError(title: "无效公钥", detail: "需要 Ed25519 原始公钥（32 字节）。", recoverySuggestionText: "向可信发布方获取公钥并独立核验指纹。")
+            }
+            let bytes = try Data(contentsOf: url)
+            let fingerprint = CompatibilityPackRepository.digest(bytes)
+            let alert = NSAlert()
+            alert.messageText = "信任此兼容包发布公钥？"
+            alert.informativeText = "兼容包包含可执行 Bridge 代码。请独立核实发布方和公钥指纹；替换公钥会使旧密钥签名的包无法使用。\nSHA-256: \(fingerprint)"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "信任公钥")
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+            try compatibilityRepository.trustPublicKey(bytes)
+            reloadCompatibilityPacks()
+        } catch { presentError(error) }
+    }
+
+    public func importCompatibilityPack(url: URL) {
+        guard canChangeLaunchProfile else { return }
+        do { try confirmCompatibilityPackInstall(CompatibilityPackRepository.readPackage(at: url)) }
+        catch { presentError(error) }
+    }
+
+    public func checkOnlineCompatibilityPack(url: URL) {
+        guard canChangeLaunchProfile else { return }
+        isCheckingCompatibilityPack = true
+        let repository = compatibilityRepository
+        Task {
+            defer { isCheckingCompatibilityPack = false }
+            do {
+                let bytes = try await repository.fetch(from: url)
+                try confirmCompatibilityPackInstall(bytes)
+            } catch { presentError(error) }
+        }
+    }
+
+    private func confirmCompatibilityPackInstall(_ bytes: Data) throws {
+        let verified = try compatibilityRepository.verify(bytes)
+        let alert = NSAlert()
+        alert.messageText = "安装已验证签名的兼容包？"
+        alert.informativeText = "\(verified.manifest.name) · r\(verified.manifest.revision)\n游戏版本：\(verified.manifest.target.gameVersion)\nDLL SHA-256: \(verified.manifest.target.originalDllSHA256)\n安装不会自动启用该包。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "安装")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        _ = try compatibilityRepository.install(bytes)
+        reloadCompatibilityPacks()
+        statusBanner = "兼容包已安装，请手动选择使用。"
+    }
+
+    public func selectCompatibilityPack(id: String?) {
+        guard canChangeLaunchProfile else { return }
+        do {
+            if let id {
+                guard let payload = selectedPayload else { return }
+                _ = try compatibilityRepository.matchingPack(id: id, payload: payload)
+            }
+            var next = configuration
+            next.selectedCompatibilityPackID = id
+            next.captureActiveProfile()
+            try configStore.save(next)
+            configuration = next
+            statusBanner = id == nil ? "已恢复内置 Bridge" : "已选择签名兼容包，下次启动生效。"
+        } catch { presentError(error) }
+    }
+
+    public func removeCompatibilityPack(id: String) {
+        guard canChangeLaunchProfile else { return }
+        guard configuration.selectedCompatibilityPackID != id,
+              configuration.sharedProfileOptions?.selectedCompatibilityPackID != id,
+              !configuration.launchProfiles.contains(where: { $0.options.selectedCompatibilityPackID == id }) else {
+            statusBanner = "兼容包仍被启动配置引用，请先切换至其他兼容包。"
+            return
+        }
+        do {
+            try compatibilityRepository.remove(id: id)
+            reloadCompatibilityPacks()
+        } catch { presentError(error) }
+    }
+
+    public func switchLaunchProfile(to id: UUID?) {
+        guard canChangeLaunchProfile else { return }
+        updateLaunchProfiles { try $0.switchLaunchProfile(to: id) }
+    }
+
+    public func createLaunchProfile(name: String, isolated: Bool) {
+        guard canChangeLaunchProfile, let payload = selectedPayload else { return }
+        updateLaunchProfiles { config in
+            try config.createLaunchProfile(name: name, payload: payload, isolated: isolated)
+        }
+    }
+
+    public func removeLaunchProfile(id: UUID) {
+        guard canChangeLaunchProfile else { return }
+        updateLaunchProfiles { try $0.removeLaunchProfile(id: id) }
+    }
+
+    private func updateLaunchProfiles(_ update: (inout LaunchConfiguration) throws -> Void) {
+        do {
+            var next = configuration
+            try update(&next)
+            let nextPaths = sharedPaths.scoped(to: next.activeLaunchProfile)
+            try nextPaths.ensureDirectoriesExist()
+            next.captureActiveProfile()
+            try configStore.save(next)
+            configuration = next
+            mods = []
+            modIssues = []
+            saveSlots = []
+            saveSnapshots = []
+            logs = []
+            diagnosticFindings = []
+            lastStagingReport = nil
+            lastLogFilePath = nil
+            lastExitCode = nil
+            reloadMods()
+            reloadSaves()
+            statusBanner = "当前启动配置：\(next.activeLaunchProfile?.name ?? "默认共享配置")"
+        } catch {
+            presentError(error)
+        }
     }
 
     private func saveModOrderAndRevalidate() {
@@ -1024,6 +1283,21 @@ public final class AppState {
 
     private func appendLogBatch(_ batch: [LogEntry]) {
         guard !batch.isEmpty else { return }
+        let marker = "[STS2MacBridge][ModState] "
+        for entry in batch {
+            if let range = entry.message.range(of: marker),
+               let data = String(entry.message[range.upperBound...]).data(using: .utf8),
+               let value = try? JSONDecoder().decode([String: String].self, from: data),
+               let id = value["id"], let status = value["state"] {
+                if modRuntimeStates[id] != "Loaded" || status == "Loaded" {
+                    modRuntimeStates[id] = status
+                }
+            } else if entry.message.contains("[STS2MacBridge][Mods] scan complete") {
+                for id in lastStagingReport?.deployedModIDs ?? [] where modRuntimeStates[id] == nil {
+                    modRuntimeStates[id] = "NotDetected"
+                }
+            }
+        }
         logs.append(contentsOf: batch)
         // Cap live UI ring buffer to keep scrolling responsive on verbose sessions; full log is persisted on disk.
         if logs.count > 5_000 {

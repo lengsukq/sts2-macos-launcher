@@ -348,6 +348,11 @@ public enum ModDeployTarget: String, Codable, Sendable, CaseIterable, Identifiab
 }
 
 public struct LaunchConfiguration: Codable, Sendable, Equatable {
+    public var launchProfiles: [GameLaunchProfile] = []
+    public var selectedLaunchProfileID: UUID?
+    public var sharedProfileOptions: LaunchProfileOptions?
+    public var sharedPayloadID: String?
+    public var selectedCompatibilityPackID: String?
     public var selectedPayloadID: String?
     public var payloads: [WindowsPayloadInfo]
     public var bridgeRuntimeCustomPath: String?
@@ -406,6 +411,11 @@ public struct LaunchConfiguration: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case selectedPayloadID
+        case launchProfiles
+        case selectedLaunchProfileID
+        case sharedProfileOptions
+        case sharedPayloadID
+        case selectedCompatibilityPackID
         case payloads
         case bridgeRuntimeCustomPath
         case customSteamApiDylibPath
@@ -427,6 +437,11 @@ public struct LaunchConfiguration: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.selectedPayloadID = try container.decodeIfPresent(String.self, forKey: .selectedPayloadID)
+        self.launchProfiles = try container.decodeIfPresent([GameLaunchProfile].self, forKey: .launchProfiles) ?? []
+        self.selectedLaunchProfileID = try container.decodeIfPresent(UUID.self, forKey: .selectedLaunchProfileID)
+        self.sharedProfileOptions = try container.decodeIfPresent(LaunchProfileOptions.self, forKey: .sharedProfileOptions)
+        self.sharedPayloadID = try container.decodeIfPresent(String.self, forKey: .sharedPayloadID)
+        self.selectedCompatibilityPackID = try container.decodeIfPresent(String.self, forKey: .selectedCompatibilityPackID)
         self.payloads = try container.decodeIfPresent([WindowsPayloadInfo].self, forKey: .payloads) ?? []
         self.bridgeRuntimeCustomPath = try container.decodeIfPresent(String.self, forKey: .bridgeRuntimeCustomPath)
         self.customSteamApiDylibPath = try container.decodeIfPresent(String.self, forKey: .customSteamApiDylibPath)
@@ -446,6 +461,10 @@ public struct LaunchConfiguration: Codable, Sendable, Equatable {
     }
 
     public var selectedPayload: WindowsPayloadInfo? {
+        if selectedLaunchProfileID != nil {
+            guard let profile = activeLaunchProfile else { return nil }
+            return payloads.first(where: profile.matches)
+        }
         guard let selectedPayloadID else { return payloads.first }
         return payloads.first(where: { $0.id == selectedPayloadID }) ?? payloads.first
     }

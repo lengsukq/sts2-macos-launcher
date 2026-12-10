@@ -29,6 +29,10 @@
 
 ## 核心功能
 
+- **存档解锁工具（v0.113.1）**：支持普通 / Mod 存档及三个槽位，选择性解锁角色、图鉴、纪元、进阶、本地成就与教程；通过游戏原版接口生成候选，正常退出后安全写回，自动创建快照。详见 [存档解锁工具](docs/save-unlock.md)。
+
+- **版本管理与独立启动配置**：按原版 `sts2.dll` SHA-256 精确识别游戏版本；当前内置目标仅覆盖已导入的 v0.113.1 指纹。支持新建独立或共享数据的启动配置，以及经 Ed25519 签名验证的 macOS 兼容包导入、选择、回退与手动 HTTPS 在线检查。详见 [版本管理与兼容包](docs/version-management.md)。
+
 - **纯自建双层 BridgeRuntime 架构**：
   - `BridgeRuntimeInspector` 使用纯 Swift 解析 Mach-O / Fat 二进制头（无需 Xcode CLT / `lipo`），支持用户层与内置 MIT 层的双层组件合并校验。
   - `BridgeExtensionDownloader` 使用 macOS 原生 `URLSessionDownloadDelegate`、`ditto`、`xattr`、`codesign` 零开发工具拉取并校验 Spine 4.2 与 FMOD 2.03.06，自动剔除非 macOS 文件。

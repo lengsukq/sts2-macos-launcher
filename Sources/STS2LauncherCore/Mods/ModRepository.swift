@@ -122,6 +122,9 @@ public struct ModRepository: Sendable {
     public func deleteMod(_ mod: ModItem) throws {
         let fm = FileManager.default
         let url = URL(fileURLWithPath: mod.folderPath)
+        guard url.deletingLastPathComponent().standardizedFileURL.path == paths.modsLibraryDirectory.standardizedFileURL.path else {
+            throw LauncherError(title: "Mod 不属于当前配置", detail: mod.folderPath, recoverySuggestionText: "刷新当前配置的 Mod 列表后重试。")
+        }
         if fm.fileExists(atPath: url.path) {
             try fm.removeItem(at: url)
         }
@@ -139,8 +142,8 @@ public struct ModRepository: Sendable {
                 issues.append(ModValidationIssue(
                     modID: mod.id,
                     severity: .warning,
-                    message: "缺少 \(GameConstants.modManifestFileName)",
-                    recoveryHint: "建议补充 mod_manifest.json 以便识别版本号与依赖关系。"
+                    message: "未识别有效 Mod JSON 清单",
+                    recoveryHint: "请确认 JSON 包含有效 id、名称或版本信息，并与 DLL/PCK 对应。"
                 ))
             }
             if mod.dllFiles.isEmpty && mod.pckFiles.isEmpty {
@@ -235,7 +238,22 @@ public struct ModRepository: Sendable {
 
         let dllFiles = items.filter { $0.pathExtension.lowercased() == "dll" }.map(\.lastPathComponent).sorted()
         let pckFiles = items.filter { $0.pathExtension.lowercased() == "pck" }.map(\.lastPathComponent).sorted()
-        let manifest = parseManifest(at: directory.appendingPathComponent(GameConstants.modManifestFileName))
+        // v0.113.1 reads any JSON manifest with a real id; prefer a manifest
+        // whose id corresponds to the actual native DLL/PCK names.
+        let assetNames = Set((dllFiles + pckFiles).map { ($0 as NSString).deletingPathExtension })
+        let candidates = items.filter { $0.pathExtension.lowercased() == "json" }
+            .compactMap { url in parseManifest(at: url).map { (url, $0) } }
+            .sorted { lhs, rhs in
+                func rank(_ pair: (URL, ModManifest)) -> Int {
+                    if assetNames.contains(pair.1.id) && pair.0.deletingPathExtension().lastPathComponent == pair.1.id { return 0 }
+                    if assetNames.contains(pair.1.id) { return 1 }
+                    if pair.0.lastPathComponent == GameConstants.modManifestFileName { return 2 }
+                    return 3
+                }
+                let l = rank(lhs), r = rank(rhs)
+                return l == r ? lhs.0.lastPathComponent < rhs.0.lastPathComponent : l < r
+            }
+        let manifest = candidates.first?.1
         let modID = manifest?.id ?? directory.lastPathComponent
         let persisted = savedState[modID] ?? savedState[directory.lastPathComponent]
 
@@ -257,11 +275,10 @@ public struct ModRepository: Sendable {
             return nil
         }
 
-        let fallbackName = url.deletingLastPathComponent().lastPathComponent
-        let id = (raw["id"] as? String)
-            ?? (raw["mod_id"] as? String)
-            ?? (raw["pck_name"] as? String)
-            ?? fallbackName
+        guard let id = raw["id"] as? String, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              id != ".", id != "..", !id.contains("/"), !id.contains("\\") else { return nil }
+        // Ignore unrelated JSON (e.g. configuration or localization files).
+        guard raw["name"] is String || raw["version"] is String || raw["has_dll"] is Bool || raw["has_pck"] is Bool else { return nil }
         let name = (raw["name"] as? String)
             ?? (raw["display_name"] as? String)
             ?? id

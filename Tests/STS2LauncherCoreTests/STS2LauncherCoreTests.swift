@@ -1,8 +1,57 @@
+import CryptoKit
 import Foundation
 import STS2LauncherCore
 import Testing
 
 struct STS2LauncherCoreTests {
+    @Test("隔离配置合成时应用已验证兼容 DLL，拒绝指纹变化并保留原产物")
+    func testIsolatedCompatibilityStaging() throws {
+        let root = try makeTempDirectory(name: "version-compat-stage")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bridgeRoot = try buildSyntheticBridgeRuntime(at: root.appendingPathComponent("bridge"), writeManifest: false)
+        let paths = LauncherPaths(baseDirectory: root.appendingPathComponent("launcher"),
+            gameUserDataDirectory: root.appendingPathComponent("game-user"), bundledBridgeRuntimeDirectory: nil)
+        let runtime = BridgeRuntimeInspector().inspect(paths: paths, customRootPath: bridgeRoot.path)
+        let win = root.appendingPathComponent("win")
+        try writeText("PCK_DATA", to: win.appendingPathComponent(GameConstants.targetPckFileName))
+        try writeText("{\"version\":\"v0.113.1\"}", to: win.appendingPathComponent("release_info.json"))
+        let dll = win.appendingPathComponent("data_sts2_windows_x86_64/sts2.dll")
+        try FileManager.default.createDirectory(at: dll.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try makeSyntheticPE32Plus(machine: PEAssemblyArchPatcher.machineAMD64, ilOnly: true).write(to: dll)
+        let payload = try WindowsPayloadInspector().inspectDirectory(at: win)
+        var config = LaunchConfiguration(payloads: [payload])
+        _ = try config.createLaunchProfile(name: "隔离配置", payload: payload, isolated: true)
+        let scoped = paths.scoped(to: config.activeLaunchProfile)
+        let repo = CompatibilityPackRepository(paths: paths)
+        let key = Curve25519.Signing.PrivateKey()
+        try repo.trustPublicKey(key.publicKey.rawRepresentation)
+        let bridge = makeSyntheticPE32Plus(machine: PEAssemblyArchPatcher.machineAMD64, ilOnly: true) + Data([0x07])
+        let manifest = CompatibilityManifest(name: "synthetic test only", revision: 1,
+            target: CompatibilityTarget(id: "fixture", gameVersion: "v0.113.1", originalDllSHA256: payload.sts2DllSha256),
+            bridgeSHA256: CompatibilityPackRepository.digest(bridge))
+        let bytes = try JSONEncoder().encode(manifest)
+        let package = SignedCompatibilityPack(manifest: bytes,
+            signature: try key.signature(for: CompatibilityPackRepository.signatureDomain + bytes), bridge: bridge)
+        let installed = try repo.install(JSONEncoder().encode(package))
+        config.selectedCompatibilityPackID = installed.id
+        let report = try RuntimeStager().stage(windowsPayload: payload, bridgeRuntime: runtime,
+            enabledMods: [], configuration: config, paths: scoped, skipCodeSign: true)
+        #expect(report.stagedAppPath == scoped.stagedAppBundle.path)
+        #expect(!FileManager.default.fileExists(atPath: paths.stagedAppBundle.path))
+        let resources = scoped.stagedAppBundle.appendingPathComponent("Contents/Resources")
+        let stagedBridge = resources.appendingPathComponent(GameConstants.macDataDirectoryName)
+            .appendingPathComponent(GameConstants.bridgeAssemblyFileName)
+        #expect(try Data(contentsOf: stagedBridge) == bridge)
+        let override = try String(contentsOf: resources.appendingPathComponent("override.cfg"), encoding: .utf8)
+        #expect(override.contains(scoped.godotCustomUserDirectoryName ?? "missing"))
+        try Data([0x4d, 0x5a]).write(to: dll)
+        #expect(throws: LauncherError.self) {
+            try RuntimeStager().stage(windowsPayload: payload, bridgeRuntime: runtime,
+                enabledMods: [], configuration: config, paths: scoped, skipCodeSign: true)
+        }
+        #expect(try Data(contentsOf: stagedBridge) == bridge)
+    }
+
     private func makeTempDirectory(name: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("sts2-launcher-tests-\(name)-\(UUID().uuidString)", isDirectory: true)

@@ -58,7 +58,9 @@ public struct SaveManager: Sendable {
         for dir in dirs {
             let metaURL = dir.appendingPathComponent("snapshot-meta.json")
             guard let data = try? Data(contentsOf: metaURL),
-                  let meta = try? decoder.decode(SaveSnapshot.self, from: data) else {
+                  let meta = try? decoder.decode(SaveSnapshot.self, from: data),
+                  let verified = try? validatedSnapshotDirectory(meta),
+                  verified.path == dir.standardizedFileURL.path else {
                 continue
             }
             snapshots.append(meta)
@@ -66,9 +68,58 @@ public struct SaveManager: Sendable {
         return snapshots.sorted(by: { $0.createdAt > $1.createdAt })
     }
 
+    /// Delete only a verified snapshot belonging to the current profile.
+    /// Never use an arbitrary archive path supplied by the caller.
+    public func deleteSnapshot(_ snapshot: SaveSnapshot) throws {
+        let directory = try validatedSnapshotDirectory(snapshot)
+        try FileManager.default.removeItem(at: directory)
+    }
+
+    private func validatedSnapshotDirectory(_ snapshot: SaveSnapshot) throws -> URL {
+        let root = paths.snapshotsDirectory.standardizedFileURL
+        let id = snapshot.id
+        func invalid() -> LauncherError {
+            LauncherError(title: "快照不属于当前配置或已失效", detail: id,
+                          recoverySuggestionText: "刷新快照列表，确认备份目录完整后重试。")
+        }
+        guard !id.isEmpty, id != ".", id != "..", !id.contains("/"), !id.contains("\\"),
+              !id.hasPrefix(".") else { throw invalid() }
+        // Reject redirected snapshot roots, including isolated profile parents.
+        let base = paths.baseDirectory.standardizedFileURL
+        var ancestor = root
+        while ancestor.path != base.path {
+            guard ancestor.path.hasPrefix(base.path + "/"),
+                  try ancestor.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey]).isSymbolicLink != true else {
+                throw invalid()
+            }
+            ancestor = ancestor.deletingLastPathComponent()
+        }
+        let directory = root.appendingPathComponent(id, isDirectory: true).standardizedFileURL
+        guard URL(fileURLWithPath: snapshot.archiveDirectoryPath).standardizedFileURL.path == directory.path,
+              directory.resolvingSymlinksInPath().path == root.resolvingSymlinksInPath().appendingPathComponent(id).path else {
+            throw invalid()
+        }
+        let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard values.isDirectory == true, values.isSymbolicLink != true else { throw invalid() }
+        let meta = directory.appendingPathComponent("snapshot-meta.json")
+        let metaValues = try meta.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard metaValues.isRegularFile == true, metaValues.isSymbolicLink != true,
+              let size = metaValues.fileSize, size <= 65536 else { throw invalid() }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let stored = try decoder.decode(SaveSnapshot.self, from: Data(contentsOf: meta))
+        guard stored.id == id, stored.accountSlotID == snapshot.accountSlotID,
+              stored.bucket == snapshot.bucket,
+              URL(fileURLWithPath: stored.archiveDirectoryPath).standardizedFileURL.path == directory.path else {
+            throw invalid()
+        }
+        return directory
+    }
+
     @discardableResult
     public func createSnapshot(for slot: SaveAccountSlot, bucket: SaveBucket, note: String) throws -> SaveSnapshot {
         try paths.ensureDirectoriesExist()
+        try validateSlot(slot, bucket: bucket)
         let fm = FileManager.default
         let sourceRoot = bucketRoot(for: slot, bucket: bucket)
         let snapshotID = makeSnapshotID(slot: slot, bucket: bucket)
@@ -110,6 +161,8 @@ public struct SaveManager: Sendable {
         from sourceBucket: SaveBucket,
         to destinationBucket: SaveBucket
     ) throws -> SaveSnapshot {
+        try validateSlot(slot, bucket: sourceBucket)
+        try validateSlot(slot, bucket: destinationBucket)
         guard sourceBucket != destinationBucket else {
             throw LauncherError(
                 title: "无效的存档转移",
@@ -154,6 +207,11 @@ public struct SaveManager: Sendable {
 
     @discardableResult
     public func restoreSnapshot(_ snapshot: SaveSnapshot, to slot: SaveAccountSlot) throws -> SaveSnapshot {
+        try validateSlot(slot, bucket: snapshot.bucket)
+        guard snapshot.accountSlotID == slot.id,
+              URL(fileURLWithPath: snapshot.archiveDirectoryPath).deletingLastPathComponent().standardizedFileURL.path == paths.snapshotsDirectory.standardizedFileURL.path else {
+            throw LauncherError(title: "快照不属于当前配置", detail: snapshot.id, recoverySuggestionText: "切换到对应启动配置后再恢复快照。")
+        }
         let fm = FileManager.default
         let archiveDataDir = URL(fileURLWithPath: snapshot.archiveDirectoryPath).appendingPathComponent("data", isDirectory: true)
         guard fm.fileExists(atPath: archiveDataDir.path) else {
@@ -186,6 +244,24 @@ public struct SaveManager: Sendable {
         }
 
         return safetyBackup
+    }
+
+    private func validateSlot(_ slot: SaveAccountSlot, bucket: SaveBucket) throws {
+        let expected = paths.gameUserDataDirectory.appendingPathComponent(slot.namespaceName, isDirectory: true)
+            .appendingPathComponent(slot.accountID, isDirectory: true).standardizedFileURL
+        let actual = URL(fileURLWithPath: slot.accountRootPath, isDirectory: true).standardizedFileURL
+        guard ["steam", "default"].contains(slot.namespaceName),
+              !slot.accountID.isEmpty, slot.accountID != ".", slot.accountID != "..", !slot.accountID.contains("/"),
+              actual.path == expected.path else {
+            throw LauncherError(title: "存档不属于当前配置", detail: slot.accountRootPath, recoverySuggestionText: "刷新存档列表后重试。")
+        }
+        if paths.isolatedProfileID != nil {
+            let base = paths.gameUserDataDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+            let resolved = bucketRoot(for: slot, bucket: bucket).resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolved.hasPrefix(base + "/") else {
+                throw LauncherError(title: "存档目录越界", detail: resolved, recoverySuggestionText: "检查独立配置内的符号链接。")
+            }
+        }
     }
 
     private func bucketRoot(for slot: SaveAccountSlot, bucket: SaveBucket) -> URL {

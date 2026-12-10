@@ -11,12 +11,13 @@ struct PayloadsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                VersionProfilesView(state: state)
                 bridgeRuntimeSection
                 windowsPayloadsSection
             }
             .padding(24)
         }
-        .navigationTitle("游戏包与运行时")
+        .navigationTitle("版本管理与运行时")
     }
 
     private var bridgeRuntimeSection: some View {

@@ -12,11 +12,13 @@ struct SavesView: View {
     @Bindable var state: AppState
     @State private var pendingTransfer: PendingTransferRequest?
     @State private var pendingRestoreSnapshot: SaveSnapshot?
+    @State private var pendingDeleteSnapshot: SaveSnapshot?
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 isolationNoteCard
+                SaveUnlockView(state: state)
                 accountSlotsSection
                 snapshotsSection
             }
@@ -214,6 +216,17 @@ struct SavesView: View {
                                 pendingRestoreSnapshot = snapshot
                             }
                             .controlSize(.small)
+                            .disabled(state.isGameRunning || state.isStaging)
+                            Button(role: .destructive) {
+                                pendingDeleteSnapshot = snapshot
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                            .controlSize(.small)
+                            .disabled(state.isGameRunning || state.isStaging)
+                            .help("删除快照")
+                            .accessibilityLabel("删除快照")
                         }
                         .padding(.vertical, 4)
                         Divider()
@@ -221,6 +234,23 @@ struct SavesView: View {
                 }
             }
             .padding(6)
+        }
+        .confirmationDialog(
+            "永久删除此快照？",
+            isPresented: Binding(
+                get: { pendingDeleteSnapshot != nil },
+                set: { if !$0 { pendingDeleteSnapshot = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingDeleteSnapshot
+        ) { snapshot in
+            Button("永久删除快照", role: .destructive) {
+                state.deleteSnapshot(snapshot)
+                pendingDeleteSnapshot = nil
+            }
+            Button("取消", role: .cancel) { pendingDeleteSnapshot = nil }
+        } message: { snapshot in
+            Text("\(snapshot.accountSlotID) · \(snapshot.bucket.displayName)\n\(snapshot.note) · \(snapshot.fileCount) 个文件\n\(snapshot.createdAt.formatted(date: .numeric, time: .standard))\n仅删除此备份，不能撤销；当前游戏存档不受影响。")
         }
     }
 }

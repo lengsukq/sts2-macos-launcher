@@ -20,7 +20,7 @@ struct ModsView: View {
                 ContentUnavailableView(
                     "Mod 库为空",
                     systemImage: "puzzlepiece.extension",
-                    description: Text("点击“导入 Mod”添加包含 mod_manifest.json / .dll / .pck 的目录或 .zip 压缩包。")
+                    description: Text("点击“导入 Mod”添加包含 Mod JSON 清单及 DLL / PCK 的目录或 .zip 压缩包。")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -33,6 +33,17 @@ struct ModsView: View {
             }
         }
         .navigationTitle("Mod 管理")
+    }
+
+    private func runtimeLabel(_ state: String) -> String {
+        switch state {
+        case "Loaded": "已加载"
+        case "Failed": "加载失败"
+        case "Disabled": "游戏内禁用 / 未确认"
+        case "DisabledDuplicate": "重复 Mod"
+        case "NotDetected": "未检测到"
+        default: state
+        }
     }
 
     private var headerBar: some View {
@@ -116,6 +127,14 @@ struct ModsView: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
                         .background(.quaternary, in: Capsule())
+                    if let runtime = state.modRuntimeStates[mod.id] {
+                        Text(runtimeLabel(runtime))
+                            .font(.caption)
+                            .foregroundStyle(runtime == "Loaded" ? Color.green : Color.orange)
+                            .help("最近一次游戏原生加载结果：\(runtime)")
+                    } else {
+                        Text("未验证").font(.caption).foregroundStyle(.secondary)
+                    }
                     if let author = mod.manifest?.author, !author.isEmpty {
                         Text("by \(author)")
                             .font(.caption)
