@@ -603,6 +603,7 @@ public struct ModManifest: Codable, Sendable, Equatable {
     public let description: String?
     public let dependencies: [String]
     public let gameVersion: String?
+    public let minimumGameVersion: String?
     public let minimumDependencyVersions: [String: String]?
 
     public init(
@@ -613,6 +614,7 @@ public struct ModManifest: Codable, Sendable, Equatable {
         description: String? = nil,
         dependencies: [String] = [],
         gameVersion: String? = nil,
+        minimumGameVersion: String? = nil,
         minimumDependencyVersions: [String: String]? = nil
     ) {
         self.id = id
@@ -622,6 +624,7 @@ public struct ModManifest: Codable, Sendable, Equatable {
         self.description = description
         self.dependencies = dependencies
         self.gameVersion = gameVersion
+        self.minimumGameVersion = minimumGameVersion
         self.minimumDependencyVersions = minimumDependencyVersions
     }
 }
@@ -635,6 +638,8 @@ public struct ModItem: Codable, Sendable, Equatable, Identifiable {
     public let pckFiles: [String]
     public var isEnabled: Bool
     public var loadOrder: Int
+    /// Presence of bundled Python server files, not proof of execution or trust.
+    public let hasBundledPythonService: Bool?
 
     public init(
         id: String,
@@ -644,7 +649,8 @@ public struct ModItem: Codable, Sendable, Equatable, Identifiable {
         dllFiles: [String],
         pckFiles: [String],
         isEnabled: Bool,
-        loadOrder: Int
+        loadOrder: Int,
+        hasBundledPythonService: Bool? = nil
     ) {
         self.id = id
         self.folderName = folderName
@@ -654,6 +660,7 @@ public struct ModItem: Codable, Sendable, Equatable, Identifiable {
         self.pckFiles = pckFiles
         self.isEnabled = isEnabled
         self.loadOrder = loadOrder
+        self.hasBundledPythonService = hasBundledPythonService
     }
 
     public var displayName: String {

@@ -61,6 +61,18 @@ struct ModImportPreviewView: View {
                             }
                             Text(row.mod.id + " · " + row.sourceName)
                                 .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            if let minimum = row.mod.manifest?.minimumGameVersion {
+                                Text("最低游戏版本：\(minimum)")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            if row.mod.hasBundledPythonService == true {
+                                Label("内置 Python 服务 · 需按 Mod 说明准备依赖及模型", systemImage: "server.rack")
+                                    .font(.caption).foregroundStyle(.orange)
+                            }
+                            if row.conflict == .new && !row.mod.isEnabled {
+                                Text("导入后默认禁用")
+                                    .font(.caption).foregroundStyle(.orange)
+                            }
                             if let manifest = row.mod.manifest, !manifest.dependencies.isEmpty {
                                 Text("依赖：" + manifest.dependencies.map { dep in
                                     if let minimum = manifest.minimumDependencyVersions?[dep.lowercased()] { return dep + " ≥ " + minimum }

@@ -246,6 +246,13 @@ struct ModsView: View {
                     Text("ID: \(mod.id)")
                     Text("DLL: \(mod.dllFiles.count)")
                     Text("PCK: \(mod.pckFiles.count)")
+                    if let minimum = mod.manifest?.minimumGameVersion {
+                        Text("游戏 ≥ \(minimum)")
+                    }
+                    if mod.hasBundledPythonService == true {
+                        Label("Python 服务", systemImage: "server.rack")
+                            .help("此 Mod 包含本地 Python 服务，请依照作者说明准备依赖及模型。启动器不会执行导入脚本。")
+                    }
                     if let deps = mod.manifest?.dependencies, !deps.isEmpty {
                         Text("依赖: \(deps.joined(separator: ", "))")
                     }

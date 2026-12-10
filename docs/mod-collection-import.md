@@ -31,6 +31,16 @@ RitsuLib 0.6.18 等框架包含 compat/版本号、shared、viewer 等完整资�
 
 真实样本签名测试：`STS2_REAL_RITSU_SIGN_TEST=1 swift test --filter testBridgeRuntimeStagingEndToEnd`，读取 Downloads 中已校验的 RitsuLib 0.6.18 官方 0.113 兼容 ZIP，使用临时合成应用验证三种部署模式和全部 24 个资源文件一致性，不启动游戏或修改个人存档。
 
+## Windows ZIP 与带本地服务的 Mod
+
+兼容 Windows 工具生成的反斜杠路径 ZIP。导入器仅在私有临时 ZIP 副本中规范化目录分隔符，并在修改前检查中央目录、本地文件头、目录穿越、绝对路径、盘符、UNC、规范化重名、文件与父目录冲突、符号链接、条目重叠及展开体积。原始 ZIP 不修改；带歧义编码或 Unicode 路径扩展的反斜杠条目仍拒绝。
+
+包含 server/start_server.sh、server/requirements.txt 和 Python 文件的 Mod 会显示本地服务标识。导入保留 Mod 目录中的附属脚本、词汇表等资源，但不会执行脚本、安装依赖、下载模型或自动管理后台服务。使用者应核对 Mod 来源及作者说明后再启用。
+
+当清单 min_game_version 高于当前游戏版本时，新导入的 Mod 默认禁用；已有 Mod 替换保留原启停状态并显示版本警告或错误。没有游戏版本信息时不猜测兼容性。
+
+真实 SpireAdvisor 测试：`STS2_REAL_SPIREADVISOR_TEST=1 swift test --filter realSpireAdvisor`，读取 Downloads 中的 SpireAdvisor-v1.8.0-STS2-v0.114.0.zip，验证识别一个 Mod、保留 60 个内部文件、原 ZIP 哈希不变，并在 v0.113.1 配置下默认禁用。发行包不含模型权重，实际推理与游戏运行兼容需另行测试。
+
 ZIP 限制：单个压缩包不超过 1 GiB，所选 ZIP 累计展开不超过 2 GiB；最多 10,000 文件及 500 个 Mod，拒绝路径越界、符号链接、加密与 ZIP64 等不支持格式。暂不递归解压 ZIP 内的其他 ZIP，不支持 RAR/7z，也不自动推断没有有效清单的 Mod。
 
 ## 验证

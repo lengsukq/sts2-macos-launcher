@@ -106,12 +106,23 @@ public struct ModRepository: Sendable {
         try saveState(for: remaining)
     }
 
-    public func validate(mods: [ModItem]) -> [ModValidationIssue] {
+    public func validate(mods: [ModItem], gameVersion: String? = nil) -> [ModValidationIssue] {
         var issues: [ModValidationIssue] = []
         let byID = Dictionary(mods.map { ($0.id.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
         let enabledMods = mods.filter(\.isEnabled)
 
         for mod in mods {
+            if let gameVersion, let minimum = mod.manifest?.minimumGameVersion,
+               ModVersion.compare(gameVersion, minimum) == .orderedAscending {
+                issues.append(ModValidationIssue(modID: mod.id, severity: mod.isEnabled ? .error : .warning,
+                    message: "游戏版本不足：当前 \(gameVersion)，要求 ≥ \(minimum)",
+                    recoveryHint: "可保留已导入文件，但应禁用此 Mod，或切换至满足要求的游戏配置。"))
+            } else if let gameVersion, let target = mod.manifest?.gameVersion,
+                      mod.manifest?.minimumGameVersion == nil, ModVersion.compare(gameVersion, target) != .orderedSame {
+                issues.append(ModValidationIssue(modID: mod.id, severity: .warning,
+                    message: "Mod 声明游戏版本 \(target)，当前 \(gameVersion)，请确认兼容性。",
+                    recoveryHint: "版本声明不是运行兼容性的证明。"))
+            }
             if mod.manifest == nil {
                 issues.append(ModValidationIssue(
                     modID: mod.id,
@@ -254,7 +265,8 @@ public struct ModRepository: Sendable {
             dllFiles: dllFiles,
             pckFiles: pckFiles,
             isEnabled: persisted?.isEnabled ?? true,
-            loadOrder: persisted?.loadOrder ?? Int.max
+            loadOrder: persisted?.loadOrder ?? Int.max,
+            hasBundledPythonService: Self.hasPythonService(at: directory) ? true : nil
         )
     }
 
@@ -295,8 +307,25 @@ public struct ModRepository: Sendable {
             description: description,
             dependencies: dependencies,
             gameVersion: gameVersion,
+            minimumGameVersion: raw["min_game_version"] as? String,
             minimumDependencyVersions: minimums.isEmpty ? nil : minimums
         )
+    }
+
+    /// Recognize the common self-contained local Python server layout without
+    /// running scripts, downloading packages, or interpreting arbitrary code.
+    static func hasPythonService(at directory: URL) -> Bool {
+        let server = directory.appendingPathComponent("server", isDirectory: true)
+        guard let values = try? server.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              values.isDirectory == true, values.isSymbolicLink != true,
+              let files = try? FileManager.default.contentsOfDirectory(at: server,
+                  includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]) else { return false }
+        let names = Set(files.filter {
+            guard let v = try? $0.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
+            return v.isRegularFile == true && v.isSymbolicLink != true
+        }.map(\.lastPathComponent))
+        return names.contains("requirements.txt") && names.contains("start_server.sh") &&
+            names.contains(where: { $0.hasSuffix(".py") })
     }
 
     private func parseDependencies(from rawValue: Any?) -> [String] {

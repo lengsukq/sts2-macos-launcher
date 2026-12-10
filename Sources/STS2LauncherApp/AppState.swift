@@ -509,7 +509,7 @@ public final class AppState {
     public func reloadMods() {
         do {
             mods = try modRepository.loadMods()
-            modIssues = modRepository.validate(mods: mods)
+            modIssues = modRepository.validate(mods: mods, gameVersion: selectedPayload?.releaseVersion)
             let ids = Set(mods.map(\.id))
             modRuntimeStates = modRuntimeStates.filter { ids.contains($0.key) }
             modRuntimeDetails = modRuntimeDetails.filter { ids.contains($0.key) }
@@ -522,11 +522,12 @@ public final class AppState {
         guard canChangeLaunchProfile else { return }
         isPreparingModImport = true
         let repository = modRepository
+        let gameVersion = selectedPayload?.releaseVersion
         Task {
             defer { isPreparingModImport = false }
             do {
                 let preview = try await Task.detached(priority: .userInitiated) {
-                    try repository.prepareImport(from: urls)
+                    try repository.prepareImport(from: urls, gameVersion: gameVersion)
                 }.value
                 modImportPreview = preview
             } catch { presentError(error) }
@@ -535,7 +536,7 @@ public final class AppState {
 
     public func modImportIssues(_ preview: ModImportPreview, selected: Set<UUID>) -> [ModValidationIssue] {
         let ids = Set(preview.candidates.filter { selected.contains($0.id) }.map { $0.mod.id.lowercased() })
-        return modRepository.validate(mods: preview.projectedMods(selected: selected))
+        return modRepository.validate(mods: preview.projectedMods(selected: selected), gameVersion: selectedPayload?.releaseVersion)
             .filter { ids.contains($0.modID.lowercased()) }
     }
 
@@ -572,7 +573,7 @@ public final class AppState {
         guard canChangeLaunchProfile else { return }
         do {
             mods = try modRepository.setEnabled(ids: ids, enabled: enabled)
-            modIssues = modRepository.validate(mods: mods)
+            modIssues = modRepository.validate(mods: mods, gameVersion: selectedPayload?.releaseVersion)
             modRuntimeStates = [:]
             modRuntimeDetails = [:]
             statusBanner = "已\(enabled ? "启用" : "关闭") \(ids.count) 个 Mod，下次启动生效。"
@@ -597,7 +598,7 @@ public final class AppState {
             let sorted = ModRepository.dependencyOrdered(try modRepository.loadMods())
             try modRepository.saveState(for: sorted)
             mods = sorted
-            modIssues = modRepository.validate(mods: mods)
+            modIssues = modRepository.validate(mods: mods, gameVersion: selectedPayload?.releaseVersion)
             statusBanner = "已按依赖关系调整加载顺序，下次启动生效。"
         } catch { presentError(error) }
     }
@@ -1347,7 +1348,7 @@ public final class AppState {
     private func saveModOrderAndRevalidate() {
         do {
             try modRepository.saveState(for: mods)
-            modIssues = modRepository.validate(mods: mods)
+            modIssues = modRepository.validate(mods: mods, gameVersion: selectedPayload?.releaseVersion)
         } catch {
             presentError(error)
         }

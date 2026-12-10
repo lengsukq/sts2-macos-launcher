@@ -104,7 +104,7 @@ public extension ModRepository {
 
     /// Prepare copies in a hidden staging area. No installed Mod or enabled
     /// state is changed until the user explicitly commits the preview.
-    func prepareImport(from sources: [URL]) throws -> ModImportPreview {
+    func prepareImport(from sources: [URL], gameVersion: String? = nil) throws -> ModImportPreview {
         try paths.ensureDirectoriesExist()
         let fm = FileManager.default
         guard !sources.isEmpty, sources.count <= 50 else { throw importError("请选择 1–50 个目录或 ZIP。") }
@@ -195,7 +195,7 @@ public extension ModRepository {
                 guard let size = values.fileSize, size <= 1024 * 1024 * 1024 else { throw importError("ZIP 超过 1 GiB。") }
                 let archive = root.appendingPathComponent("archive-\(i).zip")
                 try fm.copyItem(at: source, to: archive)
-                expandedArchiveBytes += try ModZipSafety.check(archive)
+                expandedArchiveBytes += try ModZipSafety.check(archive, normalizeWindowsPaths: true)
                 guard expandedArchiveBytes <= 2 * 1024 * 1024 * 1024 else {
                     throw importError("所选 ZIP 的累计展开体积超过 2 GiB。")
                 }
@@ -260,11 +260,22 @@ public extension ModRepository {
                     }
                 }
             }
+            let hasService = Self.hasPythonService(at: staged)
+            let incompatible = gameVersion.flatMap { current in
+                scanned.manifest.minimumGameVersion.flatMap { ModVersion.compare(current, $0) }
+            } == .orderedAscending
+            if hasService {
+                warnings.append("\(scanned.manifest.id) 包含本地 Python 服务。已保留附属资源；导入不会执行脚本。启用前请确认来源、运行依赖及模型权重。")
+            }
+            if incompatible && existing == nil {
+                warnings.append("\(scanned.manifest.id) 要求更高的游戏版本，新导入后默认禁用。")
+            }
             let mod = ModItem(id: scanned.manifest.id, folderName: folder,
                 folderPath: library.appendingPathComponent(folder).path, manifest: scanned.manifest,
                 dllFiles: scanned.files.filter { $0.pathExtension.lowercased() == "dll" }.map(\.lastPathComponent).sorted(),
                 pckFiles: scanned.files.filter { $0.pathExtension.lowercased() == "pck" }.map(\.lastPathComponent).sorted(),
-                isEnabled: existing?.isEnabled ?? true, loadOrder: existing?.loadOrder ?? Int.max)
+                isEnabled: existing?.isEnabled ?? !incompatible, loadOrder: existing?.loadOrder ?? Int.max,
+                hasBundledPythonService: hasService ? true : nil)
             rows.append(ModImportCandidate(id: rowID, mod: mod, sourceName: scanned.source,
                 conflict: conflict, installedVersion: existing?.versionText, staging: staged, destination: folder))
         }
