@@ -702,6 +702,8 @@ struct STS2LauncherCoreTests {
 
         let defaultConfig = LaunchConfiguration()
         #expect(defaultConfig.enableInGameOverlay == true)
+        #expect(defaultConfig.enableFrameDiagnostics == true)
+        #expect(defaultConfig.enableBattleWarmup == true)
         let envOn = GameProcessRunner.buildLaunchEnvironment(
             baseEnvironment: [:],
             stagedReport: dummyReport,
@@ -709,9 +711,13 @@ struct STS2LauncherCoreTests {
             paths: paths
         )
         #expect(envOn["STS2_BRIDGE_HUD"] == "1")
+        #expect(envOn["STS2_BRIDGE_FRAME_DIAGNOSTICS"] == "1")
+        #expect(envOn["STS2_BRIDGE_BATTLE_WARMUP"] == "1")
 
         var disabledConfig = LaunchConfiguration()
         disabledConfig.enableInGameOverlay = false
+        disabledConfig.enableFrameDiagnostics = false
+        disabledConfig.enableBattleWarmup = false
         let envOff = GameProcessRunner.buildLaunchEnvironment(
             baseEnvironment: [:],
             stagedReport: dummyReport,
@@ -719,6 +725,21 @@ struct STS2LauncherCoreTests {
             paths: paths
         )
         #expect(envOff["STS2_BRIDGE_HUD"] == "0")
+        #expect(envOff["STS2_BRIDGE_FRAME_DIAGNOSTICS"] == "0")
+        #expect(envOff["STS2_BRIDGE_BATTLE_WARMUP"] == "0")
+    }
+
+    @Test("帧时间诊断独立于 HUD 且旧配置默认开启")
+    func testFrameDiagnosticsConfiguration() throws {
+        let old = try JSONDecoder().decode(LaunchConfiguration.self, from: Data("{\"enableInGameOverlay\":false}".utf8))
+        #expect(!old.enableInGameOverlay)
+        #expect(old.enableFrameDiagnostics)
+        #expect(old.enableBattleWarmup)
+        var disabled = old
+        disabled.enableFrameDiagnostics = false
+        disabled.enableBattleWarmup = false
+        let roundTrip = try JSONDecoder().decode(LaunchConfiguration.self, from: JSONEncoder().encode(disabled))
+        #expect(roundTrip == disabled)
     }
 
     @Test("空白用户目录下自动回退使用 .app 内置相对路径 BridgeRuntime，且纯 Swift Mach-O 解析不依赖 lipo")

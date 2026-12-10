@@ -77,6 +77,23 @@ flowchart TD
 
 ## 4. Mod 管理、存档安全隔离与崩溃诊断
 
+### 启动与首次战斗性能诊断
+
+设置中的「启动及首次战斗卡顿诊断」默认开启，可独立于 HUD 关闭。Bridge 在 Godot 主线程上采样前 300 秒的帧间隔，每 5 秒输出一条 `[STS2MacBridge][Perf]` 日志，包括平均及最大帧间隔、超过 25ms / 100ms 的次数、暂停、GC 各代回收次数变化，以及当前 Godot 版本暴露的管线编译计数变化。采样窗口也可能包含场景切换或失焦，不能单凭某次峰值认定攻击卡顿原因。对照冷启动首击、同一特效重复使用及重启后的首击日志再决定资源预热范围。
+
+HUD 隐藏时暂停 CPU / 内存采样；紧凑模式只计算平均帧间隔，展开时才排序计算 1% Low。诊断不改变战斗状态、渲染质量或游戏资源。
+
+### 首次战斗资源与特效预热
+
+`BattleWarmup` 由同一生命周期钩子独立安装，通过 `STS2_BRIDGE_BATTLE_WARMUP=1` 开启（启动器设置默认开启）。启动 14 秒后、窗口聚焦且无按键、连续 24 个帧间隔不超过 22ms 时才启动一个新任务，75 秒后不再发起新任务。每次只发起一个异步加载请求，确认 Loaded 后才取回资源；复用原游戏已缓存资源，不替换原缓存对象。
+
+- 先预热实际运行日志中出现的易伤、力量及其他常用战斗纹理；最多保留八张不超过 1024×1024 像素的纹理引用，减少场景间重新读取。
+- 分帧扫描实际游戏的 `res://scenes/vfx/`（最多 12 个目录），按攻击、斩击、命中等文件名选取最多六个候选场景。只读取 PackedScene 的 SceneState，提取兼容的原生 Sprite2D / GPUParticles2D 材质；不实例化游戏场景。
+- 64×64 不显示的独立 SubViewport 中提交最多八个渲染任务。粒子任务仅四个粒子，不触发游戏脚本、真实战斗、存档或音效；兼容渲染器跳过 GPU 粒子。该方案仅预热匹配的管线变体，不能保证覆盖所有战斗 Shader、Spine 或 FMOD 冷启动。
+- 在 `[Warmup]` 日志查看实际候选、加载时间及渲染请求数，结合 `[Perf]` 的 `peakUtc`、管线编译增量、GC 计数，以及同时间段原始卡牌执行日志验证首击效果。资源存在性、渲染驱动及运行时兼容性均动态检查；异常时停止预热，不阻断正常游戏。
+
+实机基线（v0.113.1，Metal Forward+，2026-12-10）：首次 Bash 动作从开始执行至完成约 5.125s，后续一次约 0.305s；同会话期间粒子 Shader 缓存目录新增或更新 20 个 Metal 缓存文件。动作耗时不等于帧时间，缓存文件修改时间也不能单独证明首次 Bash 的瓶颈。后续使用同一角色与攻击做预热开关 A/B 对照，保持分辨率、画质和存档一致，不清理用户现有缓存。
+
 - **Mod 管理 (`ModRepository`)**：扫描 `mods-library/` 下的 `mod_manifest.json` / `*.dll` / `*.pck`，启动前执行缺失依赖、未启用前置依赖、循环依赖与缺失入口检查；同步 Mod 时仅清理带 `.sts2_launcher_managed` 标记的受管目录，保护用户手动文件。
 - **存档隔离 (`SaveManager`)**：自动发现 `~/Library/Application Support/SlayTheSpire2/` 下 `steam/<AccountID>` 与 `default/<AccountID>` 的普通存档与 `modded/` 存档；支持在 `~/Library/Application Support/STS2MacLauncher/snapshots/` 创建不可变时间戳快照，任何互转或恢复覆盖前均强制先备份目标槽位。
 - **崩溃自动诊断 (`CrashDiagnostics`)**：结合退出码与流式 stdout/stderr 日志识别签名失效 / `SIGKILL`、`DOTNET_STARTUP_HOOKS` 注入失败、`deps.json` / `hostpolicy` 解析错误、`Vortice` / `DXGI` 泄漏、`libspine_godot` / `libGodotFmod` 缺失、`libsteam_api` 初始化失败、程序集架构不兼容与 Mod 冲突并给出可操作恢复建议。

@@ -360,6 +360,8 @@ public struct LaunchConfiguration: Codable, Sendable, Equatable {
     public var writeSteamAppIDFile: Bool
     public var enableFastMultiplayer: Bool
     public var enableInGameOverlay: Bool
+    public var enableFrameDiagnostics: Bool
+    public var enableBattleWarmup: Bool
     public var enableVerboseLogging: Bool
     public var disableDotNetWriteXorExecute: Bool
     public var customArguments: String
@@ -377,6 +379,8 @@ public struct LaunchConfiguration: Codable, Sendable, Equatable {
         writeSteamAppIDFile: Bool = true,
         enableFastMultiplayer: Bool = false,
         enableInGameOverlay: Bool = true,
+        enableFrameDiagnostics: Bool = true,
+        enableBattleWarmup: Bool = true,
         enableVerboseLogging: Bool = false,
         disableDotNetWriteXorExecute: Bool = false,
         customArguments: String = ""
@@ -393,6 +397,8 @@ public struct LaunchConfiguration: Codable, Sendable, Equatable {
         self.writeSteamAppIDFile = writeSteamAppIDFile
         self.enableFastMultiplayer = enableFastMultiplayer
         self.enableInGameOverlay = enableInGameOverlay
+        self.enableFrameDiagnostics = enableFrameDiagnostics
+        self.enableBattleWarmup = enableBattleWarmup
         self.enableVerboseLogging = enableVerboseLogging
         self.disableDotNetWriteXorExecute = disableDotNetWriteXorExecute
         self.customArguments = customArguments
@@ -411,6 +417,8 @@ public struct LaunchConfiguration: Codable, Sendable, Equatable {
         case writeSteamAppIDFile
         case enableFastMultiplayer
         case enableInGameOverlay
+        case enableFrameDiagnostics
+        case enableBattleWarmup
         case enableVerboseLogging
         case disableDotNetWriteXorExecute
         case customArguments
@@ -430,6 +438,8 @@ public struct LaunchConfiguration: Codable, Sendable, Equatable {
         self.writeSteamAppIDFile = try container.decodeIfPresent(Bool.self, forKey: .writeSteamAppIDFile) ?? true
         self.enableFastMultiplayer = try container.decodeIfPresent(Bool.self, forKey: .enableFastMultiplayer) ?? false
         self.enableInGameOverlay = try container.decodeIfPresent(Bool.self, forKey: .enableInGameOverlay) ?? true
+        self.enableFrameDiagnostics = try container.decodeIfPresent(Bool.self, forKey: .enableFrameDiagnostics) ?? true
+        self.enableBattleWarmup = try container.decodeIfPresent(Bool.self, forKey: .enableBattleWarmup) ?? true
         self.enableVerboseLogging = try container.decodeIfPresent(Bool.self, forKey: .enableVerboseLogging) ?? false
         self.disableDotNetWriteXorExecute = try container.decodeIfPresent(Bool.self, forKey: .disableDotNetWriteXorExecute) ?? false
         self.customArguments = try container.decodeIfPresent(String.self, forKey: .customArguments) ?? ""

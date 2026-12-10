@@ -116,6 +116,29 @@ struct SettingsView: View {
                 ))
             }
 
+            Section("战斗性能") {
+                Toggle("首次战斗资源与特效预热", isOn: Binding(
+                    get: { state.configuration.enableBattleWarmup },
+                    set: {
+                        state.configuration.enableBattleWarmup = $0
+                        state.persistConfiguration()
+                    }
+                ))
+                Text("在启动后的稳定帧中分批预热常用战斗纹理和兼容的 2D 特效材质，下一次启动生效。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle("启动及首次战斗卡顿诊断", isOn: Binding(
+                    get: { state.configuration.enableFrameDiagnostics },
+                    set: {
+                        state.configuration.enableFrameDiagnostics = $0
+                        state.persistConfiguration()
+                    }
+                ))
+                Text("记录启动后前 5 分钟的帧时间尖峰、GC 与可用的渲染管线计数，下一次启动生效。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("启动与兼容选项") {
                 Picker("Mod 部署目标", selection: Binding(
                     get: { state.configuration.modDeployTarget },

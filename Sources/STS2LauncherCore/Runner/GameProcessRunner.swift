@@ -148,6 +148,8 @@ public final class GameProcessRunner: @unchecked Sendable {
         }
 
         environment["STS2_BRIDGE_HUD"] = configuration.enableInGameOverlay ? "1" : "0"
+        environment["STS2_BRIDGE_FRAME_DIAGNOSTICS"] = configuration.enableFrameDiagnostics ? "1" : "0"
+        environment["STS2_BRIDGE_BATTLE_WARMUP"] = configuration.enableBattleWarmup ? "1" : "0"
 
         let frameworksSteamDylib = stagedFrameworksDir.appendingPathComponent("libsteam_api.dylib")
         let dataSteamDylib = stagedDataDir.appendingPathComponent("libsteam_api.dylib")

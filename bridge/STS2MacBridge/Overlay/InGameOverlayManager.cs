@@ -33,11 +33,17 @@ namespace STS2MacBridge.Overlay
                 && !string.Equals(raw.Trim(), "false", StringComparison.OrdinalIgnoreCase);
         }
 
+        public static bool FrameDiagnosticsEnabled() =>
+            System.Environment.GetEnvironmentVariable("STS2_BRIDGE_FRAME_DIAGNOSTICS") == "1";
+
+        public static bool BattleWarmupEnabled() =>
+            System.Environment.GetEnvironmentVariable("STS2_BRIDGE_BATTLE_WARMUP") == "1";
+
         public static void RegisterLifecycleHook(Harmony harmony, Assembly sts2Assembly)
         {
-            if (!IsHudEnabled())
+            if (!IsHudEnabled() && !FrameDiagnosticsEnabled() && !BattleWarmupEnabled())
             {
-                Console.WriteLine("[STS2MacBridge] STS2_BRIDGE_HUD=0; skipping in-game overlay hook.");
+                Console.WriteLine("[STS2MacBridge] HUD, frame diagnostics and battle warmup disabled; skipping lifecycle hook.");
                 return;
             }
 
@@ -151,7 +157,7 @@ namespace STS2MacBridge.Overlay
 
         public static void ScheduleInstallOnMainThread()
         {
-            if (!OverlayBootstrap.IsHudEnabled())
+            if (!OverlayBootstrap.IsHudEnabled() && !OverlayBootstrap.FrameDiagnosticsEnabled() && !OverlayBootstrap.BattleWarmupEnabled())
             {
                 return;
             }
@@ -184,6 +190,21 @@ namespace STS2MacBridge.Overlay
                 if (Engine.GetMainLoop() is not SceneTree tree || tree.Root is null)
                 {
                     Interlocked.Exchange(ref _installScheduled, 0);
+                    return;
+                }
+
+                if (OverlayBootstrap.FrameDiagnosticsEnabled())
+                {
+                    try { FrameDiagnostics.Install(tree); }
+                    catch (Exception ex) { Console.Error.WriteLine("[STS2MacBridge][Perf] install failed: " + ex.Message); }
+                }
+                if (OverlayBootstrap.BattleWarmupEnabled())
+                {
+                    try { BattleWarmup.Install(tree); }
+                    catch (Exception ex) { Console.Error.WriteLine("[STS2MacBridge][Warmup] install failed: " + ex.Message); }
+                }
+                if (!OverlayBootstrap.IsHudEnabled())
+                {
                     return;
                 }
 
@@ -441,15 +462,15 @@ namespace STS2MacBridge.Overlay
                 PollHotkeys();
                 ExpireQuitConfirmationsIfNeeded(now);
 
+                if (!_isVisible)
+                {
+                    return;
+                }
+
                 double elapsedCpuSec = (now - _lastCpuSampleTimestamp) / (double)Stopwatch.Frequency;
                 if (elapsedCpuSec >= CpuSampleIntervalSeconds)
                 {
                     RefreshCpuAndMemory(now, force: false);
-                }
-
-                if (!_isVisible)
-                {
-                    return;
                 }
 
                 double elapsedUiSec = (now - _lastUiRefreshTimestamp) / (double)Stopwatch.Frequency;
@@ -614,11 +635,19 @@ namespace STS2MacBridge.Overlay
                 for (int i = 0; i < count; i++)
                 {
                     double value = _frameTimesMs[i];
-                    _sortScratchMs[i] = value;
+                    if (_isExpanded)
+                    {
+                        _sortScratchMs[i] = value;
+                    }
                     sum += value;
                 }
 
                 avgFrameMs = sum / count;
+                if (!_isExpanded)
+                {
+                    onePercentLowFps = 0;
+                    return;
+                }
                 Array.Sort(_sortScratchMs, 0, count);
 
                 int slowCount = Math.Max(1, (int)Math.Ceiling(count * 0.01));

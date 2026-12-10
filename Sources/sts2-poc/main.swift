@@ -119,7 +119,7 @@ struct STS2PoCCLI {
             case "launch":
                 let options = parseFlagArguments(Array(args.dropFirst()))
                 guard let winPath = options["--win"] else {
-                    fail("用法：sts2-poc launch --win <windows-dir-or-zip> [--bridge <dir>] [--steam-api <libsteam_api.dylib>] [--skip-steam-verification] [--driver auto|metal|vulkan|opengl3] [--no-mods] [--no-hud] [--fastmp] [--verbose]")
+                    fail("用法：sts2-poc launch --win <windows-dir-or-zip> [--bridge <dir>] [--steam-api <libsteam_api.dylib>] [--skip-steam-verification] [--driver auto|metal|vulkan|opengl3] [--no-mods] [--no-hud] [--no-warmup] [--no-frame-diagnostics] [--fastmp] [--verbose]")
                 }
                 if args.contains("--skip-steam-verification"), options["--steam-api"] != nil {
                     fail("--skip-steam-verification（测试模式）不能与 --steam-api 同时使用。")
@@ -142,6 +142,8 @@ struct STS2PoCCLI {
                 config.renderingDriver = driver
                 config.enableMods = !args.contains("--no-mods")
                 config.enableInGameOverlay = !args.contains("--no-hud")
+                config.enableBattleWarmup = !args.contains("--no-warmup")
+                config.enableFrameDiagnostics = !args.contains("--no-frame-diagnostics")
                 config.enableFastMultiplayer = args.contains("--fastmp")
                 config.enableVerboseLogging = args.contains("--verbose")
 
@@ -328,7 +330,7 @@ struct STS2PoCCLI {
           sts2-poc fetch-auth-deps [--bridge <dir>]
           sts2-poc inspect-win <windows-dir-or-zip>
           sts2-poc stage --win <windows-dir-or-zip> [--bridge <dir>] [--steam-api <libsteam_api.dylib>] [--skip-steam-verification] [--driver auto|metal|vulkan|opengl3] [--no-mods]
-          sts2-poc launch --win <windows-dir-or-zip> [--bridge <dir>] [--steam-api <libsteam_api.dylib>] [--skip-steam-verification] [--driver auto|metal|vulkan|opengl3] [--no-mods] [--no-hud] [--fastmp] [--verbose]
+          sts2-poc launch --win <windows-dir-or-zip> [--bridge <dir>] [--steam-api <libsteam_api.dylib>] [--skip-steam-verification] [--driver auto|metal|vulkan|opengl3] [--no-mods] [--no-hud] [--no-warmup] [--no-frame-diagnostics] [--fastmp] [--verbose]
           sts2-poc mods
           sts2-poc saves
         """)
