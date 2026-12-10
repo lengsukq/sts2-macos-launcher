@@ -162,12 +162,10 @@ struct DashboardView: View {
                         HStack(spacing: 14) {
                             Toggle("启用 Mod", isOn: Binding(
                                 get: { state.configuration.enableMods },
-                                set: {
-                                    state.configuration.enableMods = $0
-                                    state.persistConfiguration()
-                                }
+                                set: { state.setGlobalModsEnabled($0) }
                             ))
                             .toggleStyle(.checkbox)
+                            .disabled(!state.canChangeLaunchProfile)
 
                             Toggle("局域网联机模式 (--fastmp)", isOn: Binding(
                                 get: { state.configuration.enableFastMultiplayer },

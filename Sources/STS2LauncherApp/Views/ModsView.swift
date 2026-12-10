@@ -5,10 +5,14 @@ import UniformTypeIdentifiers
 
 struct ModsView: View {
     @Bindable var state: AppState
+    @State private var selectionMode = false
+    @State private var selectedIDs: Set<String> = []
+    @State private var pendingDisable: Set<String> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             headerBar
+            if selectionMode { batchBar }
             Divider()
 
             if !state.modIssues.isEmpty {
@@ -33,6 +37,31 @@ struct ModsView: View {
             }
         }
         .navigationTitle("Mod 管理")
+        .onChange(of: state.mods.map(\.id)) { _, ids in
+            selectedIDs.formIntersection(ids)
+        }
+        .onChange(of: state.configuration.selectedLaunchProfileID) { _, _ in
+            selectedIDs.removeAll()
+            selectionMode = false
+        }
+        .confirmationDialog("关闭前置 Mod？", isPresented: Binding(
+            get: { !pendingDisable.isEmpty },
+            set: { if !$0 { pendingDisable.removeAll() } }
+        ), titleVisibility: .visible, presenting: pendingDisable) { ids in
+            Button("确认关闭", role: .destructive) {
+                state.setModsEnabled(ids: ids, enabled: false)
+                pendingDisable.removeAll()
+            }
+            Button("取消", role: .cancel) { pendingDisable.removeAll() }
+        } message: { ids in
+            Text("以下仍启用的 Mod 依赖本次关闭的项目：\n" + affectedDependents(ids).joined(separator: "、") + "\n它们可能无法加载；不会自动改变这些 Mod 的开关。")
+        }
+        .sheet(item: Binding(
+            get: { state.modImportPreview },
+            set: { if $0 == nil { state.cancelModImport() } }
+        )) { preview in
+            ModImportPreviewView(state: state, preview: preview)
+        }
     }
 
     private func runtimeLabel(_ state: String) -> String {
@@ -50,18 +79,22 @@ struct ModsView: View {
         HStack(spacing: 12) {
             Toggle("启动时启用 Mod", isOn: Binding(
                 get: { state.configuration.enableMods },
-                set: {
-                    state.configuration.enableMods = $0
-                    state.persistConfiguration()
-                }
+                set: { state.setGlobalModsEnabled($0) }
             ))
             .toggleStyle(.switch)
+            .disabled(!state.canChangeLaunchProfile)
 
-            Text("已启用 \(state.enabledModCount) / \(state.mods.count)")
+            Text(state.configuration.enableMods ? "已启用 \(state.enabledModCount) / \(state.mods.count)" : "全部暂停加载")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
             Spacer()
+
+            Button(selectionMode ? "完成选择" : "批量管理") {
+                selectionMode.toggle()
+                selectedIDs.removeAll()
+            }
+            .disabled(!state.canChangeLaunchProfile || state.mods.isEmpty)
 
             Button {
                 state.openDirectoryInFinder(state.paths.modsLibraryDirectory)
@@ -75,9 +108,45 @@ struct ModsView: View {
                 Label("导入 Mod", systemImage: "plus")
             }
             .buttonStyle(.borderedProminent)
+            .disabled(!state.canChangeLaunchProfile)
+            if state.isPreparingModImport {
+                ProgressView().controlSize(.small)
+                Text("正在扫描合集…").font(.caption).foregroundStyle(.secondary)
+            }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
+    }
+
+    private var batchBar: some View {
+        HStack(spacing: 12) {
+            Text("已选 \(selectedIDs.count) 项").font(.caption)
+            Button("全选") { selectedIDs = Set(state.mods.map(\.id)) }
+            Button("清空") { selectedIDs.removeAll() }
+            Spacer()
+            Button("启用选中") { state.setModsEnabled(ids: selectedIDs, enabled: true) }
+                .disabled(selectedIDs.isEmpty)
+            Button("关闭选中") { requestDisable(selectedIDs) }
+                .disabled(selectedIDs.isEmpty)
+            Button("自动排序") { state.autoSortMods() }
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 20).padding(.bottom, 10)
+        .disabled(!state.canChangeLaunchProfile)
+    }
+
+    private func affectedDependents(_ ids: Set<String>) -> [String] {
+        let keys = Set(ids.map { $0.lowercased() })
+        return state.mods.filter { mod in
+            mod.isEnabled && !ids.contains(mod.id) &&
+                (mod.manifest?.dependencies.contains { keys.contains($0.lowercased()) } ?? false)
+        }.map(\.displayName)
+    }
+
+    private func requestDisable(_ ids: Set<String>) {
+        guard !ids.isEmpty, state.canChangeLaunchProfile else { return }
+        if affectedDependents(ids).isEmpty { state.setModsEnabled(ids: ids, enabled: false) }
+        else { pendingDisable = ids }
     }
 
     private var issuesBanner: some View {
@@ -106,17 +175,31 @@ struct ModsView: View {
         let issuesForMod = state.modIssues.filter { $0.modID == mod.id }
 
         return HStack(spacing: 12) {
+            if selectionMode {
+                Toggle("选择", isOn: Binding(
+                    get: { selectedIDs.contains(mod.id) },
+                    set: { value in
+                        if value { selectedIDs.insert(mod.id) } else { selectedIDs.remove(mod.id) }
+                    }
+                )).labelsHidden().toggleStyle(.checkbox)
+            }
             Text("#\(index + 1)")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .frame(width: 28, alignment: .trailing)
 
-            Toggle("", isOn: Binding(
+            Toggle("启用", isOn: Binding(
                 get: { mod.isEnabled },
-                set: { state.setModEnabled(mod.id, enabled: $0) }
+                set: { value in
+                    if value { state.setModEnabled(mod.id, enabled: true) }
+                    else { requestDisable([mod.id]) }
+                }
             ))
             .labelsHidden()
-            .toggleStyle(.checkbox)
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(!state.canChangeLaunchProfile)
+            .help("独立启停，下次启动生效")
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
@@ -131,7 +214,7 @@ struct ModsView: View {
                         Text(runtimeLabel(runtime))
                             .font(.caption)
                             .foregroundStyle(runtime == "Loaded" ? Color.green : Color.orange)
-                            .help("最近一次游戏原生加载结果：\(runtime)")
+                            .help(state.modRuntimeDetails[mod.id] ?? "最近一次游戏原生加载结果：\(runtime)")
                     } else {
                         Text("未验证").font(.caption).foregroundStyle(.secondary)
                     }
@@ -152,6 +235,11 @@ struct ModsView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
+                }
+
+                if let detail = state.modRuntimeDetails[mod.id], state.modRuntimeStates[mod.id] != nil {
+                    Text(detail).font(.caption).foregroundStyle(.orange).lineLimit(3)
+                        .textSelection(.enabled)
                 }
 
                 HStack(spacing: 12) {
@@ -210,13 +298,13 @@ struct ModsView: View {
 
     private func chooseModPanel() {
         let panel = NSOpenPanel()
-        panel.title = "选择 Mod 目录或 .zip 压缩包"
+        panel.title = "选择 Mod / 合集目录或 ZIP（可多选）"
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowedContentTypes = [.zip, .folder]
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            state.importMod(from: url)
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            state.prepareModImport(from: panel.urls)
         }
     }
 }

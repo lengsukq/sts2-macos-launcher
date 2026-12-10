@@ -15,6 +15,7 @@ namespace STS2MacBridge.Patches
     {
         private const string HarmonyId = "io.github.lengsukq.sts2macbridge";
         private const string EnvModsDir = "STS2_BRIDGE_MODS_DIR";
+        private const string EnvBundleModsDir = "STS2_BRIDGE_BUNDLE_MODS_DIR";
         private const string EnvNativeModsDir = "STS2_BRIDGE_NATIVE_MODS_DIR";
         private static int _extraModsScanned;
 
@@ -67,14 +68,6 @@ namespace STS2MacBridge.Patches
                     Console.WriteLine("[STS2MacBridge] SentryService.Initialize not found; skipping patch.");
                     return;
                 }
-                MethodInfo? discover = FindMethod(sts2Assembly, TypeModManager, "ReadModsInDirRecursive");
-                if (discover is null)
-                {
-                    Console.Error.WriteLine("[STS2MacBridge][Mods] Native discovery method not found.");
-                    return;
-                }
-                harmony.Patch(discover, postfix: new HarmonyMethod(RequirePatchMethod(nameof(ModDiscoveryPostfix))));
-
                 MethodInfo prefix = RequirePatchMethod(nameof(SkipVoidMethodPrefix));
                 harmony.Patch(target, prefix: new HarmonyMethod(prefix));
                 Console.WriteLine("[STS2MacBridge] Patched SentryService.Initialize (skipped).");
@@ -156,6 +149,14 @@ namespace STS2MacBridge.Patches
                     Console.WriteLine("[STS2MacBridge] ModManager.Initialize not found; skipping extra mods patch.");
                     return;
                 }
+
+                MethodInfo? discover = FindMethod(sts2Assembly, TypeModManager, "ReadModsInDirRecursive");
+                if (discover != null)
+                    harmony.Patch(discover, postfix: new HarmonyMethod(RequirePatchMethod(nameof(ModDiscoveryPostfix))));
+                else
+                    Console.Error.WriteLine("[STS2MacBridge][Mods] Native discovery method not found.");
+                ModEnablePolicy.Register(harmony, sts2Assembly);
+                ModAssemblyPreflight.Register(harmony, sts2Assembly);
 
                 if (initMethod.ReturnType == typeof(Task))
                 {
@@ -239,8 +240,7 @@ namespace STS2MacBridge.Patches
                 var extra = Environment.GetEnvironmentVariable(EnvModsDir);
                 if (string.IsNullOrEmpty(native) || string.IsNullOrEmpty(extra) ||
                     Path.GetFullPath(__0) != Path.GetFullPath(native) ||
-                    Path.GetFullPath(extra) == Path.GetFullPath(native) ||
-                    !Directory.Exists(extra) || Interlocked.Exchange(ref _extraModsScanned, 1) != 0)
+                    Interlocked.Exchange(ref _extraModsScanned, 1) != 0)
                     return;
                 var manager = FindType(_sts2Assembly!, TypeModManager)!;
                 var source = FindType(_sts2Assembly!, TypeModSource)!;
@@ -249,10 +249,19 @@ namespace STS2MacBridge.Patches
                 var read = manager.GetMethod("ReadModsInDirRecursive", AnyMember)
                     ?? throw new MissingMethodException("ReadModsInDirRecursive");
                 var keys = CollectModKeys(mods);
-                int count = mods.Count;
-                read.Invoke(null, new object?[] { extra, Enum.Parse(source, "ModsDirectory"), null });
-                var added = DeduplicateNewMods(mods, count, keys);
-                Console.WriteLine($"[STS2MacBridge][Mods] Discovered {added.Count} extra mod(s) before native loading.");
+                // The signed bundle stores managed DLL/PCK trees in Resources.
+                // Scan that copy first, then the user directory for manual mods;
+                // never load duplicate IDs from both copies.
+                var scanned = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Path.GetFullPath(native) };
+                foreach (var root in new[] { Environment.GetEnvironmentVariable(EnvBundleModsDir), extra })
+                {
+                    if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root) ||
+                        !scanned.Add(Path.GetFullPath(root))) continue;
+                    int count = mods.Count;
+                    read.Invoke(null, new object?[] { root, Enum.Parse(source, "ModsDirectory"), null });
+                    var added = DeduplicateNewMods(mods, count, keys);
+                    Console.WriteLine($"[STS2MacBridge][Mods] Discovered {added.Count} extra mod(s) in {root} before native loading.");
+                }
             }
             catch (Exception ex) { Console.Error.WriteLine("[STS2MacBridge][Mods] Extra discovery failed: " + ex.Message); }
         }
@@ -262,6 +271,7 @@ namespace STS2MacBridge.Patches
             try
             {
                 var manager = FindType(_sts2Assembly!, TypeModManager);
+                if (manager != null) ModEnablePolicy.SyncNativeSettings(manager);
                 if (manager?.GetField("_mods", AnyMember)?.GetValue(null) is not IList mods) return;
                 foreach (object? mod in mods)
                 {

@@ -42,6 +42,9 @@ public final class AppState {
     public var mods: [ModItem] = []
     public var modIssues: [ModValidationIssue] = []
     public var modRuntimeStates: [String: String] = [:]
+    public var modRuntimeDetails: [String: String] = [:]
+    public var modImportPreview: ModImportPreview?
+    public var isPreparingModImport = false
     public var saveSlots: [SaveAccountSlot] = []
     public var saveSnapshots: [SaveSnapshot] = []
     public var logs: [LogEntry] = []
@@ -232,6 +235,7 @@ public final class AppState {
             mods = []
             modIssues = []
             modRuntimeStates = [:]
+            modRuntimeDetails = [:]
             presentError(error)
         }
     }
@@ -508,29 +512,98 @@ public final class AppState {
             modIssues = modRepository.validate(mods: mods)
             let ids = Set(mods.map(\.id))
             modRuntimeStates = modRuntimeStates.filter { ids.contains($0.key) }
+            modRuntimeDetails = modRuntimeDetails.filter { ids.contains($0.key) }
         } catch {
             presentError(error)
         }
     }
 
-    public func importMod(from url: URL) {
+    public func prepareModImport(from urls: [URL]) {
+        guard canChangeLaunchProfile else { return }
+        isPreparingModImport = true
+        let repository = modRepository
+        Task {
+            defer { isPreparingModImport = false }
+            do {
+                let preview = try await Task.detached(priority: .userInitiated) {
+                    try repository.prepareImport(from: urls)
+                }.value
+                modImportPreview = preview
+            } catch { presentError(error) }
+        }
+    }
+
+    public func modImportIssues(_ preview: ModImportPreview, selected: Set<UUID>) -> [ModValidationIssue] {
+        let ids = Set(preview.candidates.filter { selected.contains($0.id) }.map { $0.mod.id.lowercased() })
+        return modRepository.validate(mods: preview.projectedMods(selected: selected))
+            .filter { ids.contains($0.modID.lowercased()) }
+    }
+
+    public func confirmModImport(selected: Set<UUID>) {
+        guard let preview = modImportPreview, !isGameRunning && !isStaging else { return }
         do {
-            let imported = try modRepository.importMod(from: url)
+            _ = try modRepository.commitImport(preview, selected: selected)
+            for row in preview.candidates where selected.contains(row.id) {
+                modRuntimeStates.removeValue(forKey: row.mod.id)
+                modRuntimeDetails.removeValue(forKey: row.mod.id)
+            }
+            modImportPreview = nil
             reloadMods()
-            statusBanner = "已导入 Mod：\(imported.displayName)"
+            statusBanner = "已导入 \(selected.count) 个 Mod，已按依赖关系排序。"
         } catch {
+            modRepository.discardImport(preview)
+            modImportPreview = nil
+            reloadMods()
             presentError(error)
         }
+    }
+
+    public func cancelModImport() {
+        guard let preview = modImportPreview else { return }
+        modRepository.discardImport(preview)
+        modImportPreview = nil
     }
 
     public func setModEnabled(_ modID: String, enabled: Bool) {
-        guard let idx = mods.firstIndex(where: { $0.id == modID }) else { return }
-        mods[idx].isEnabled = enabled
-        modRuntimeStates.removeValue(forKey: modID)
-        saveModOrderAndRevalidate()
+        setModsEnabled(ids: [modID], enabled: enabled)
+    }
+
+    public func setModsEnabled(ids: Set<String>, enabled: Bool) {
+        guard canChangeLaunchProfile else { return }
+        do {
+            mods = try modRepository.setEnabled(ids: ids, enabled: enabled)
+            modIssues = modRepository.validate(mods: mods)
+            modRuntimeStates = [:]
+            modRuntimeDetails = [:]
+            statusBanner = "已\(enabled ? "启用" : "关闭") \(ids.count) 个 Mod，下次启动生效。"
+        } catch {
+            reloadMods()
+            presentError(error)
+        }
+    }
+
+    public func setGlobalModsEnabled(_ enabled: Bool) {
+        guard canChangeLaunchProfile else { return }
+        configuration.enableMods = enabled
+        persistConfiguration()
+        modRuntimeStates = [:]
+        modRuntimeDetails = [:]
+        statusBanner = enabled ? "已打开 Mod 总开关，下次启动生效。" : "已关闭全部 Mod 加载，保留各 Mod 的独立开关。"
+    }
+
+    public func autoSortMods() {
+        guard canChangeLaunchProfile else { return }
+        do {
+            let sorted = ModRepository.dependencyOrdered(try modRepository.loadMods())
+            try modRepository.saveState(for: sorted)
+            mods = sorted
+            modIssues = modRepository.validate(mods: mods)
+            statusBanner = "已按依赖关系调整加载顺序，下次启动生效。"
+        } catch { presentError(error) }
     }
 
     public func moveMod(id: String, offset: Int) {
+        guard canChangeLaunchProfile else { return }
         guard let currentIndex = mods.firstIndex(where: { $0.id == id }) else { return }
         let targetIndex = currentIndex + offset
         guard mods.indices.contains(targetIndex) else { return }
@@ -543,6 +616,7 @@ public final class AppState {
     }
 
     public func deleteMod(_ mod: ModItem) {
+        guard canChangeLaunchProfile else { return }
         do {
             try modRepository.deleteMod(mod)
             reloadMods()
@@ -691,6 +765,7 @@ public final class AppState {
         isStaging = true
         logs = []
         modRuntimeStates = [:]
+        modRuntimeDetails = [:]
         diagnosticFindings = []
         lastExitCode = nil
         statusBanner = "正在合成自建桥接运行沙盒…"
@@ -1127,6 +1202,7 @@ public final class AppState {
         !isGameRunning && !isStaging && !isImporting && !isDownloadingExtensions
             && !isBuildingBridgeRuntime && !isSteamAuthInProgress
             && !isDownloadingAuthDeps && !isVerifyingSteamOwnership && !isCheckingCompatibilityPack
+            && !isPreparingModImport && modImportPreview == nil
     }
 
     public func profileDataURL(_ profile: GameLaunchProfile) -> URL {
@@ -1284,8 +1360,14 @@ public final class AppState {
     private func appendLogBatch(_ batch: [LogEntry]) {
         guard !batch.isEmpty else { return }
         let marker = "[STS2MacBridge][ModState] "
+        let checkMarker = "[STS2MacBridge][ModCheck] "
         for entry in batch {
-            if let range = entry.message.range(of: marker),
+            if let range = entry.message.range(of: checkMarker),
+               let data = String(entry.message[range.upperBound...]).data(using: .utf8),
+               let value = try? JSONDecoder().decode([String: String].self, from: data),
+               let id = value["id"], let detail = value["detail"] {
+                modRuntimeDetails[id] = detail
+            } else if let range = entry.message.range(of: marker),
                let data = String(entry.message[range.upperBound...]).data(using: .utf8),
                let value = try? JSONDecoder().decode([String: String].self, from: data),
                let id = value["id"], let status = value["state"] {
@@ -1295,6 +1377,10 @@ public final class AppState {
             } else if entry.message.contains("[STS2MacBridge][Mods] scan complete") {
                 for id in lastStagingReport?.deployedModIDs ?? [] where modRuntimeStates[id] == nil {
                     modRuntimeStates[id] = "NotDetected"
+                }
+                for mod in mods where modRuntimeStates[mod.id] == "Failed" && modRuntimeDetails[mod.id] == nil {
+                    let failed = (mod.manifest?.dependencies ?? []).filter { modRuntimeStates[$0] == "Failed" }
+                    if !failed.isEmpty { modRuntimeDetails[mod.id] = "前置 Mod 加载失败：" + failed.joined(separator: "、") }
                 }
             }
         }

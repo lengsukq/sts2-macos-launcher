@@ -69,7 +69,7 @@ flowchart TD
 3. **`PlatformPatches`**（基于 `0Harmony` 宽容反射）：
    - 跳过 `SentryService.Initialize` 并将 `PrefsSave.UploadData` getter 返回 `false`；
    - 拦截 `OsDebugInfo.LogSystemInfo` 与 `OsDebugInfo.GetSystemInfoString`，防止在 macOS 上调用 Windows Vortice/DXGI 导致崩溃；
-   - 当 `STS2_BRIDGE_MODS_DIR` 存在时，在 `ModManager.Initialize` 后追加扫描受管 Mod 目录并去重加载；
+   - 当 `STS2_BRIDGE_MODS_DIR` 存在时，在原版 ModManager 发现阶段追加扫描 `Contents/Resources/mods` 和用户 Mod 目录，按 ID 去重后交给原版排序、许可与依赖校验；多层 Mod 资源不再放入 `Contents/MacOS`；
    - 默认、本地 Steamworks 与 SteamKit2 正式模式下不包含任何绕过平台所有权验证或 DRM 保护的补丁；唯一例外是测试模式：仅当启动器设置 `STS2_BRIDGE_SKIP_STEAM_VERIFICATION=1`（`SteamAuthMode.testSkipSteamVerification`）时，`TestSteamSkipBridge` 才注册并让 `NGame.InitializePlatform` 直接返回 `true`（玩家名返回测试昵称「测试玩家」），供本地测试已导入游戏副本的桥接与 Mod 加载。此时不部署 `libsteam_api.dylib` / SteamKit2 依赖，Steam 联机、成就与创意工坊不可用；该环境变量在其他模式下由启动器显式清除，不会从父进程继承泄漏。
 4. **渲染驱动切换**：通过 `RenderingDriver`（自动 / Metal / Vulkan / OpenGL3）在非自动模式下向 Godot 传递 `--rendering-driver <value>`。
 

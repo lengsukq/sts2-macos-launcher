@@ -478,6 +478,11 @@ struct STS2LauncherCoreTests {
         let managedModDir = paths.modsLibraryDirectory.appendingPathComponent("QuickRestart", isDirectory: true)
         try writeText(#"{"id":"quick_restart","name":"Quick Restart","version":"1.0.0"}"#, to: managedModDir.appendingPathComponent("mod_manifest.json"))
         try writeText("MOD_DLL", to: managedModDir.appendingPathComponent("QuickRestart.dll"))
+        // Reproduce the multi-level data layout that codesign used to mistake
+        // for nested macOS code, as in RitsuLib's compatibility variants.
+        try writeText("RUNTIME_DLL", to: managedModDir.appendingPathComponent("compat/0.113.0/Runtime.dll"))
+        try writeText("SHARED_DLL", to: managedModDir.appendingPathComponent("shared/Shared.dll"))
+        try writeText("VIEWER", to: managedModDir.appendingPathComponent("viewer/assets/index.js"))
 
         let winInfo = try WindowsPayloadInspector().inspectDirectory(at: winDir)
         let bridgeInfo = BridgeRuntimeInspector().inspect(paths: paths)
@@ -604,6 +609,107 @@ struct STS2LauncherCoreTests {
         #expect(env["DOTNET_STARTUP_HOOKS"] == stagedData.appendingPathComponent("STS2MacBridge.dll").path)
         #expect(env["STS2_BRIDGE_STEAM_DYLIB"] == stagedFrameworks.appendingPathComponent("libsteam_api.dylib").path)
         #expect(env["STS2_BRIDGE_MODS_DIR"] == paths.gameUserModsDirectory.path)
+        #expect(env["STS2_BRIDGE_BUNDLE_MODS_DIR"] == stagedApp.appendingPathComponent("Contents/Resources/mods").path)
+        #expect(env["STS2_BRIDGE_NATIVE_MODS_DIR"] == stagedApp.appendingPathComponent("Contents/MacOS/mods").path)
+        #expect(fm.fileExists(atPath: stagedApp.appendingPathComponent("Contents/Resources/mods/QuickRestart/compat/0.113.0/Runtime.dll").path))
+        #expect(!fm.fileExists(atPath: stagedApp.appendingPathComponent("Contents/MacOS/mods/QuickRestart").path))
+        #expect(report.managedModIDs == ["quick_restart"])
+        #expect(env["STS2_BRIDGE_MOD_POLICY"]?.contains("quick_restart") == true)
+
+        // Switching deployment targets removes stale launcher-owned copies
+        // in the old location, without deleting manually installed files.
+        var bundleConfig = config
+        bundleConfig.modDeployTarget = .bundleOnly
+        let bundleReport = try RuntimeStager().stage(windowsPayload: winInfo, bridgeRuntime: bridgeInfo,
+            enabledMods: mods, configuration: bundleConfig, paths: paths, skipCodeSign: true)
+        #expect(bundleReport.deployedModIDs == ["quick_restart"])
+        let userCopy = paths.gameUserModsDirectory.appendingPathComponent("QuickRestart")
+        let bundleCopy = paths.stagedAppBundle.appendingPathComponent("Contents/Resources/mods/QuickRestart")
+        #expect(!fm.fileExists(atPath: userCopy.path))
+        #expect(fm.fileExists(atPath: bundleCopy.path))
+        #expect(fm.fileExists(atPath: manualModFile.path))
+        let bundleEnv = GameProcessRunner.buildLaunchEnvironment(baseEnvironment: env,
+            stagedReport: bundleReport, configuration: bundleConfig, paths: paths)
+        #expect(bundleEnv["STS2_BRIDGE_MODS_DIR"] == bundleCopy.deletingLastPathComponent().path)
+        #expect(bundleEnv["STS2_BRIDGE_BUNDLE_MODS_DIR"] == nil)
+
+        // Individually disabling an imported Mod removes its deployment in
+        // both places while keeping the source library and native policy ID.
+        let disabled = try ModRepository(paths: paths).setEnabled(ids: ["quick_restart"], enabled: false)
+        let disabledReport = try RuntimeStager().stage(windowsPayload: winInfo, bridgeRuntime: bridgeInfo,
+            enabledMods: disabled, configuration: bundleConfig, paths: paths, skipCodeSign: true)
+        #expect(disabledReport.deployedModIDs.isEmpty)
+        #expect(disabledReport.managedModIDs == ["quick_restart"])
+        #expect(!fm.fileExists(atPath: bundleCopy.path))
+        #expect(!fm.fileExists(atPath: userCopy.path))
+        #expect(fm.fileExists(atPath: managedModDir.path))
+        let disabledEnv = GameProcessRunner.buildLaunchEnvironment(baseEnvironment: [:],
+            stagedReport: disabledReport, configuration: bundleConfig, paths: paths)
+        let json = try #require(disabledEnv["STS2_BRIDGE_MOD_POLICY"])
+        let policy = try JSONDecoder().decode([[String: String]].self, from: Data(json.utf8))
+        #expect(policy == [["id": "quick_restart", "enabled": "0"]])
+        let enabledAgain = try ModRepository(paths: paths).setEnabled(ids: ["quick_restart"], enabled: true)
+        var globalOff = config
+        globalOff.enableMods = false
+        #expect(globalOff.resolvedLaunchArguments().contains("--nomods"))
+        let offReport = try RuntimeStager().stage(windowsPayload: winInfo, bridgeRuntime: bridgeInfo,
+            enabledMods: enabledAgain, configuration: globalOff, paths: paths, skipCodeSign: true)
+        #expect(offReport.deployedModIDs.isEmpty)
+        #expect(try ModRepository(paths: paths).loadMods().first?.isEnabled == true)
+        #expect(fm.fileExists(atPath: manualModFile.path))
+        let offEnv = GameProcessRunner.buildLaunchEnvironment(baseEnvironment: env,
+            stagedReport: offReport, configuration: globalOff, paths: paths)
+        #expect(offEnv["STS2_BRIDGE_MOD_POLICY"] == nil)
+        #expect(offEnv["STS2_BRIDGE_MODS_DIR"] == nil)
+        #expect(offEnv["STS2_BRIDGE_NATIVE_MODS_DIR"] == nil)
+        #expect(offEnv["STS2_BRIDGE_BUNDLE_MODS_DIR"] == nil)
+
+        if ProcessInfo.processInfo.environment["STS2_REAL_RITSU_SIGN_TEST"] == "1" {
+            // Real downloaded official archive, synthetic game bundle and
+            // isolated Mod library. Never execute any Mod or original game.
+            let archive = fm.homeDirectoryForCurrentUser.appendingPathComponent("Downloads/STS2.RitsuLib.Compat.0.113.0.0.6.18.github.zip")
+            let repo = ModRepository(paths: paths)
+            let preview = try repo.prepareImport(from: [archive])
+            defer { repo.discardImport(preview) }
+            let ritsu = try #require(preview.candidates.first { $0.mod.id == "STS2-RitsuLib" })
+            #expect(ritsu.mod.versionText == "0.6.18")
+            let installed = try repo.commitImport(preview, selected: [ritsu.id])
+            let item = try #require(installed.first { $0.id == "STS2-RitsuLib" })
+            let source = URL(fileURLWithPath: item.folderPath)
+            for target in [ModDeployTarget.both, .bundleOnly, .userDataOnly] {
+                var targetConfig = config
+                targetConfig.modDeployTarget = target
+                let signed = try RuntimeStager().stage(windowsPayload: winInfo, bridgeRuntime: bridgeInfo,
+                    enabledMods: installed, configuration: targetConfig, paths: paths, skipCodeSign: false)
+                #expect(signed.didAdHocSign)
+                let signedApp = URL(fileURLWithPath: signed.stagedAppPath)
+                let verify = try SystemCommandRunner.run(executablePath: "/usr/bin/codesign",
+                    arguments: ["--verify", "--deep", "--strict", signedApp.path])
+                try #require(verify.exitCode == 0, "real RitsuLib signature: \(verify.stderr)")
+                let native = signedApp.appendingPathComponent("Contents/MacOS/mods/STS2-RitsuLib")
+                let bundle = signedApp.appendingPathComponent("Contents/Resources/mods/STS2-RitsuLib")
+                let user = paths.gameUserModsDirectory.appendingPathComponent("STS2-RitsuLib")
+                #expect(!fm.fileExists(atPath: native.path))
+                #expect(fm.fileExists(atPath: bundle.path) == (target != .userDataOnly))
+                #expect(fm.fileExists(atPath: user.path) == (target != .bundleOnly))
+                let files = try #require(fm.enumerator(at: source, includingPropertiesForKeys: [.isRegularFileKey]))
+                var count = 0
+                for case let file as URL in files {
+                    guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
+                    let sourcePath = source.resolvingSymlinksInPath().path + "/"
+                    let filePath = file.resolvingSymlinksInPath().path
+                    try #require(filePath.hasPrefix(sourcePath))
+                    let relative = String(filePath.dropFirst(sourcePath.count))
+                    let original = try Data(contentsOf: file)
+                    for destination in [bundle, user] where fm.fileExists(atPath: destination.path) {
+                        #expect(try Data(contentsOf: destination.appendingPathComponent(relative)) == original)
+                    }
+                    count += 1
+                }
+                #expect(count >= 20)
+                print("REAL_RITSU_SIGNATURE: target=\(target.rawValue) verified=true preservedFiles=\(count)")
+            }
+        }
     }
 
     @Test("Mod 依赖校验能够检测缺失依赖、加载顺序倒置与循环依赖")

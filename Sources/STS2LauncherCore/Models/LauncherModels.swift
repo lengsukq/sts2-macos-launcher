@@ -342,7 +342,7 @@ public enum ModDeployTarget: String, Codable, Sendable, CaseIterable, Identifiab
         switch self {
         case .both: return "同时同步到应用支持目录与 Staged 包内（推荐）"
         case .userDataOnly: return "仅 ~/Library/Application Support/SlayTheSpire2/mods"
-        case .bundleOnly: return "仅 Staged .app/Contents/MacOS/mods"
+        case .bundleOnly: return "仅 Staged .app/Contents/Resources/mods"
         }
     }
 }
@@ -471,6 +471,9 @@ public struct LaunchConfiguration: Codable, Sendable, Equatable {
 
     public func resolvedLaunchArguments() -> [String] {
         var args: [String] = []
+        if !enableMods {
+            args.append("--nomods")
+        }
         if let driverCLI = renderingDriver.cliValue {
             args.append(contentsOf: ["--rendering-driver", driverCLI])
         }
@@ -497,6 +500,7 @@ public struct StagingReport: Codable, Sendable, Equatable {
     public let copiedManagedDlls: [String]
     public let preservedMacNativeCount: Int
     public let deployedModIDs: [String]
+    public let managedModIDs: [String]
     public let wroteSteamAppID: Bool
     public let didAdHocSign: Bool
     public let steamApiLinked: Bool
@@ -516,6 +520,7 @@ public struct StagingReport: Codable, Sendable, Equatable {
         copiedManagedDlls: [String],
         preservedMacNativeCount: Int,
         deployedModIDs: [String],
+        managedModIDs: [String] = [],
         wroteSteamAppID: Bool,
         didAdHocSign: Bool,
         steamApiLinked: Bool = false,
@@ -534,6 +539,7 @@ public struct StagingReport: Codable, Sendable, Equatable {
         self.copiedManagedDlls = copiedManagedDlls
         self.preservedMacNativeCount = preservedMacNativeCount
         self.deployedModIDs = deployedModIDs
+        self.managedModIDs = managedModIDs
         self.wroteSteamAppID = wroteSteamAppID
         self.didAdHocSign = didAdHocSign
         self.steamApiLinked = steamApiLinked
@@ -554,6 +560,7 @@ public struct StagingReport: Codable, Sendable, Equatable {
         case copiedManagedDlls
         case preservedMacNativeCount
         case deployedModIDs
+        case managedModIDs
         case wroteSteamAppID
         case didAdHocSign
         case steamApiLinked
@@ -575,6 +582,7 @@ public struct StagingReport: Codable, Sendable, Equatable {
         self.copiedManagedDlls = try container.decode([String].self, forKey: .copiedManagedDlls)
         self.preservedMacNativeCount = try container.decode(Int.self, forKey: .preservedMacNativeCount)
         self.deployedModIDs = try container.decode([String].self, forKey: .deployedModIDs)
+        self.managedModIDs = try container.decodeIfPresent([String].self, forKey: .managedModIDs) ?? self.deployedModIDs
         self.wroteSteamAppID = try container.decode(Bool.self, forKey: .wroteSteamAppID)
         self.didAdHocSign = try container.decode(Bool.self, forKey: .didAdHocSign)
         self.steamApiLinked = try container.decodeIfPresent(Bool.self, forKey: .steamApiLinked) ?? false
@@ -595,6 +603,7 @@ public struct ModManifest: Codable, Sendable, Equatable {
     public let description: String?
     public let dependencies: [String]
     public let gameVersion: String?
+    public let minimumDependencyVersions: [String: String]?
 
     public init(
         id: String,
@@ -603,7 +612,8 @@ public struct ModManifest: Codable, Sendable, Equatable {
         author: String? = nil,
         description: String? = nil,
         dependencies: [String] = [],
-        gameVersion: String? = nil
+        gameVersion: String? = nil,
+        minimumDependencyVersions: [String: String]? = nil
     ) {
         self.id = id
         self.name = name
@@ -612,6 +622,7 @@ public struct ModManifest: Codable, Sendable, Equatable {
         self.description = description
         self.dependencies = dependencies
         self.gameVersion = gameVersion
+        self.minimumDependencyVersions = minimumDependencyVersions
     }
 }
 

@@ -200,10 +200,7 @@ public struct RuntimeStager: Sendable {
                 at: stagedResources.appendingPathComponent("release_info.json"),
                 with: winReleaseInfoURL
             )
-            try replaceFile(
-                at: stagedMacOS.appendingPathComponent("release_info.json"),
-                with: winReleaseInfoURL
-            )
+            try linkExecutableResource(named: "release_info.json", macOSDir: stagedMacOS)
         }
 
         // 2c. Write Godot override.cfg before codesign to disable expensive per-warning C# stack traces
@@ -255,8 +252,9 @@ public struct RuntimeStager: Sendable {
         // 5. Write steam_appid.txt if enabled
         var wroteSteamAppID = false
         if configuration.writeSteamAppIDFile {
-            let steamAppIDURL = stagedMacOS.appendingPathComponent(GameConstants.steamAppIDFileName)
+            let steamAppIDURL = stagedResources.appendingPathComponent(GameConstants.steamAppIDFileName)
             try Data((GameConstants.steamAppID + "\n").utf8).write(to: steamAppIDURL, options: .atomic)
+            try linkExecutableResource(named: GameConstants.steamAppIDFileName, macOSDir: stagedMacOS)
             wroteSteamAppID = true
         }
 
@@ -269,6 +267,7 @@ public struct RuntimeStager: Sendable {
             orderedMods,
             target: configuration.modDeployTarget,
             stagedMacOSDir: stagedMacOS,
+            stagedResourcesDir: stagedResources,
             userModsDir: paths.gameUserModsDirectory
         )
 
@@ -288,6 +287,7 @@ public struct RuntimeStager: Sendable {
             copiedManagedDlls: assemblyResult.copiedManagedDlls,
             preservedMacNativeCount: assemblyResult.preservedMacNativeCount,
             deployedModIDs: deployedModIDs,
+            managedModIDs: enabledMods.sorted(by: { $0.loadOrder < $1.loadOrder }).map(\.id),
             wroteSteamAppID: wroteSteamAppID,
             didAdHocSign: !skipCodeSign,
             steamApiLinked: nativeDeployResult.steamApiLinked,
@@ -1145,7 +1145,7 @@ public struct RuntimeStager: Sendable {
         }
         let data = Data(overrideText.utf8)
         try data.write(to: stagedResourcesDir.appendingPathComponent("override.cfg"), options: .atomic)
-        try data.write(to: stagedMacOSDir.appendingPathComponent("override.cfg"), options: .atomic)
+        try linkExecutableResource(named: "override.cfg", macOSDir: stagedMacOSDir)
     }
 
     private func installHostfxrBridgeShimIfPresent(
@@ -1182,6 +1182,17 @@ public struct RuntimeStager: Sendable {
         try replaceFile(at: stagedHostfxr, with: shimSource)
     }
 
+    /// A relative link preserves executable-relative lookups after the app
+    /// is moved from the temporary stage into its final location.
+    private func linkExecutableResource(named name: String, macOSDir: URL) throws {
+        let fm = FileManager.default
+        let link = macOSDir.appendingPathComponent(name)
+        if fm.fileExists(atPath: link.path) || (try? fm.destinationOfSymbolicLink(atPath: link.path)) != nil {
+            try fm.removeItem(at: link)
+        }
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "../Resources/" + name)
+    }
+
     private func replaceFile(at destination: URL, with source: URL) throws {
         let fm = FileManager.default
         if fm.fileExists(atPath: destination.path) {
@@ -1194,16 +1205,22 @@ public struct RuntimeStager: Sendable {
         _ mods: [ModItem],
         target: ModDeployTarget,
         stagedMacOSDir: URL,
+        stagedResourcesDir: URL,
         userModsDir: URL
     ) throws -> [String] {
+        // A managed Mod is a data tree, not a nested macOS code bundle.
+        // In particular, RitsuLib contains compat/<version> and shared DLLs.
+        // Keep it in Resources so codesign seals the entire tree as resources.
+        let bundleMods = stagedResourcesDir.appendingPathComponent(GameConstants.modsFolderName, isDirectory: true)
+        let nativeDiscoveryDir = stagedMacOSDir.appendingPathComponent(GameConstants.modsFolderName, isDirectory: true)
         var targetDirs: [URL] = []
         switch target {
         case .both:
-            targetDirs = [stagedMacOSDir.appendingPathComponent(GameConstants.modsFolderName, isDirectory: true), userModsDir]
+            targetDirs = [bundleMods, userModsDir]
         case .userDataOnly:
             targetDirs = [userModsDir]
         case .bundleOnly:
-            targetDirs = [stagedMacOSDir.appendingPathComponent(GameConstants.modsFolderName, isDirectory: true)]
+            targetDirs = [bundleMods]
         }
 
         let fm = FileManager.default
@@ -1212,10 +1229,15 @@ public struct RuntimeStager: Sendable {
         // Native ModManager must encounter its bundle mods directory even when
         // the user chooses user-data-only deployment. The bridge scans the
         // extra directory during this native discovery phase, not afterward.
-        try fm.createDirectory(at: stagedMacOSDir.appendingPathComponent(GameConstants.modsFolderName, isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: nativeDiscoveryDir, withIntermediateDirectories: true)
 
-        for destinationModsDir in targetDirs {
+        // Clean both locations even when the deployment target changes or
+        // the global switch is off. Keep all unmanaged user files.
+        for destinationModsDir in [nativeDiscoveryDir, bundleMods, userModsDir] {
             try fm.createDirectory(at: destinationModsDir, withIntermediateDirectories: true)
+            guard try destinationModsDir.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+                throw LauncherError(title: "Mod 部署目录不安全", detail: destinationModsDir.path, recoverySuggestionText: "请使用真实目录而非符号链接。")
+            }
 
             // Clean up legacy order file inside mods/ so STS2's ModManager never tries to parse it as a ModManifest.
             let legacyOrderFile = destinationModsDir.appendingPathComponent(legacyOrderFileName)
@@ -1231,12 +1253,17 @@ public struct RuntimeStager: Sendable {
 
             // Only remove subdirectories previously managed by this launcher so user manual files stay safe.
             for dir in existing {
+                let values = try dir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard values.isDirectory == true, values.isSymbolicLink != true else { continue }
                 let marker = dir.appendingPathComponent(markerFileName)
                 if fm.fileExists(atPath: marker.path) {
+                    let markerValues = try marker.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                    guard markerValues.isRegularFile == true, markerValues.isSymbolicLink != true else { continue }
                     try fm.removeItem(at: dir)
                 }
             }
 
+            guard targetDirs.contains(destinationModsDir) else { continue }
             for mod in mods {
                 let targetModDir = destinationModsDir.appendingPathComponent(mod.folderName, isDirectory: true)
                 guard !fm.fileExists(atPath: targetModDir.path) else {
@@ -1310,7 +1337,7 @@ public struct RuntimeStager: Sendable {
 
         let result = try SystemCommandRunner.run(
             executablePath: "/usr/bin/codesign",
-            arguments: ["--force", "--deep", "--sign", "-", appBundle.path]
+            arguments: ["--force", "--sign", "-", appBundle.path]
         )
         guard result.exitCode == 0 else {
             throw LauncherError(
@@ -1318,6 +1345,20 @@ public struct RuntimeStager: Sendable {
                 detail: result.stderr.trimmingCharacters(in: .whitespacesAndNewlines),
                 dataSafetyNote: "原始游戏包与 BridgeRuntime 均未改动，本次合成已安全中止。",
                 recoverySuggestionText: "请确认 Xcode Command Line Tools 已安装（codesign 可用），并检查磁盘权限。"
+            )
+        }
+        // Sign native children explicitly above; deep is appropriate for
+        // verification, not for recursively signing arbitrary resource trees.
+        let verification = try SystemCommandRunner.run(
+            executablePath: "/usr/bin/codesign",
+            arguments: ["--verify", "--deep", "--strict", appBundle.path]
+        )
+        guard verification.exitCode == 0 else {
+            throw LauncherError(
+                title: "Staged 应用签名校验失败",
+                detail: verification.stderr.trimmingCharacters(in: .whitespacesAndNewlines),
+                dataSafetyNote: "原始游戏包、Mod 库与 BridgeRuntime 未改动，未替换原合成应用。",
+                recoverySuggestionText: "请检查日志中的具体原生组件或资源路径后重新合成。"
             )
         }
     }

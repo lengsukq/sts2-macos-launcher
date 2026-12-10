@@ -155,6 +155,8 @@ public final class GameProcessRunner: @unchecked Sendable {
         environment["STS2_BRIDGE_HUD"] = configuration.enableInGameOverlay ? "1" : "0"
         environment["STS2_BRIDGE_FRAME_DIAGNOSTICS"] = configuration.enableFrameDiagnostics ? "1" : "0"
         environment["STS2_BRIDGE_BATTLE_WARMUP"] = configuration.enableBattleWarmup ? "1" : "0"
+        environment["STS2_BRIDGE_NATIVE_CACHE"] =
+            stagedReport.windowsSts2Sha256.lowercased() == CompatibilityTarget.current.originalDllSHA256.lowercased() ? "1" : "0"
 
         let frameworksSteamDylib = stagedFrameworksDir.appendingPathComponent("libsteam_api.dylib")
         let dataSteamDylib = stagedDataDir.appendingPathComponent("libsteam_api.dylib")
@@ -180,22 +182,37 @@ public final class GameProcessRunner: @unchecked Sendable {
         }
 
         if configuration.enableMods {
+            let ids = stagedReport.managedModIDs.isEmpty ? stagedReport.deployedModIDs : stagedReport.managedModIDs
+            let enabled = Set(stagedReport.deployedModIDs.map { $0.lowercased() })
+            let policy = ids.map { ["id": $0, "enabled": enabled.contains($0.lowercased()) ? "1" : "0"] }
+            if let data = try? JSONEncoder().encode(policy), let json = String(data: data, encoding: .utf8) {
+                environment["STS2_BRIDGE_MOD_POLICY"] = json
+            } else {
+                environment.removeValue(forKey: "STS2_BRIDGE_MOD_POLICY")
+            }
             environment["STS2_BRIDGE_NATIVE_MODS_DIR"] = stagedAppURL
                 .appendingPathComponent("Contents/MacOS", isDirectory: true)
                 .appendingPathComponent(GameConstants.modsFolderName, isDirectory: true).path
             let modsDir: URL
+            let bundleModsDir = stagedAppURL
+                .appendingPathComponent("Contents/Resources", isDirectory: true)
+                .appendingPathComponent(GameConstants.modsFolderName, isDirectory: true)
+            environment.removeValue(forKey: "STS2_BRIDGE_BUNDLE_MODS_DIR")
             switch configuration.modDeployTarget {
             case .bundleOnly:
-                modsDir = stagedAppURL
-                    .appendingPathComponent("Contents/MacOS", isDirectory: true)
-                    .appendingPathComponent(GameConstants.modsFolderName, isDirectory: true)
-            case .userDataOnly, .both:
+                modsDir = bundleModsDir
+            case .userDataOnly:
                 modsDir = paths.gameUserModsDirectory
+            case .both:
+                modsDir = paths.gameUserModsDirectory
+                environment["STS2_BRIDGE_BUNDLE_MODS_DIR"] = bundleModsDir.path
             }
             environment["STS2_BRIDGE_MODS_DIR"] = modsDir.path
         } else {
             environment.removeValue(forKey: "STS2_BRIDGE_MODS_DIR")
+            environment.removeValue(forKey: "STS2_BRIDGE_BUNDLE_MODS_DIR")
             environment.removeValue(forKey: "STS2_BRIDGE_NATIVE_MODS_DIR")
+            environment.removeValue(forKey: "STS2_BRIDGE_MOD_POLICY")
         }
 
         if configuration.disableDotNetWriteXorExecute {

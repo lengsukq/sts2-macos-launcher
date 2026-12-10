@@ -58,65 +58,39 @@ public struct ModRepository: Sendable {
         try data.write(to: paths.modsConfigFile, options: .atomic)
     }
 
+    /// Persist a single or batch change in one atomic state write. Do not
+    /// implicitly enable dependencies or disable unrelated dependents.
+    public func setEnabled(ids: Set<String>, enabled: Bool) throws -> [ModItem] {
+        var mods = try loadMods()
+        let known = Set(mods.map(\.id))
+        guard !ids.isEmpty, ids.isSubset(of: known) else {
+            throw LauncherError(title: "Mod 列表已变化", detail: "部分选择已不存在。",
+                recoverySuggestionText: "刷新列表后重新选择。")
+        }
+        for index in mods.indices where ids.contains(mods[index].id) {
+            mods[index].isEnabled = enabled
+        }
+        if enabled { mods = Self.dependencyOrdered(mods) }
+        try saveState(for: mods)
+        return mods
+    }
+
+    /// Compatibility entry point for callers importing exactly one new Mod.
+    /// Collections and replacements must use the explicit preview/commit API.
     public func importMod(from sourceURL: URL) throws -> ModItem {
-        try paths.ensureDirectoriesExist()
-        let fm = FileManager.default
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: sourceURL.path, isDirectory: &isDir) else {
-            throw LauncherError(
-                title: "找不到待导入的 Mod",
-                detail: "路径不存在：\(sourceURL.path)",
-                recoverySuggestionText: "请确认 Mod 文件夹或 .zip 压缩包路径有效。"
-            )
+        let preview = try prepareImport(from: [sourceURL])
+        defer { discardImport(preview) }
+        guard preview.candidates.count == 1, let row = preview.candidates.first,
+              row.conflict == .new else {
+            throw LauncherError(title: "需要导入预览", detail: "检测到合集、无效资源或已有版本冲突。",
+                recoverySuggestionText: "通过批量导入预览选择项目并确认替换。")
         }
-
-        let stagingRoot: URL
-        var cleanupTempDir: URL?
-        defer {
-            if let cleanupTempDir {
-                try? fm.removeItem(at: cleanupTempDir)
-            }
+        let installed = try commitImport(preview, selected: [row.id])
+        guard let mod = installed.first(where: { $0.id == row.mod.id }) else {
+            throw LauncherError(title: "未找到导入结果", detail: row.mod.id,
+                recoverySuggestionText: "刷新 Mod 库后检查导入结果。")
         }
-
-        if isDir.boolValue {
-            stagingRoot = sourceURL
-        } else if sourceURL.pathExtension.lowercased() == "zip" {
-            let tempDir = paths.modsLibraryDirectory.appendingPathComponent(".import-\(UUID().uuidString)", isDirectory: true)
-            cleanupTempDir = tempDir
-            try SystemCommandRunner.extractZip(at: sourceURL, to: tempDir)
-            stagingRoot = resolveModRoot(in: tempDir)
-        } else {
-            throw LauncherError(
-                title: "不支持的 Mod 格式",
-                detail: "仅支持导入 Mod 目录或 .zip 压缩包（收到：\(sourceURL.lastPathComponent)）。",
-                recoverySuggestionText: "请把包含 mod_manifest.json / .dll / .pck 的目录或 zip 拖入启动器。"
-            )
-        }
-
-        let tempInspect = inspectModDirectory(stagingRoot, savedState: [:])
-        guard tempInspect.manifest != nil || !tempInspect.dllFiles.isEmpty || !tempInspect.pckFiles.isEmpty else {
-            throw LauncherError(
-                title: "未识别到有效的 Mod 文件",
-                detail: "目录 \(stagingRoot.lastPathComponent) 内缺少 mod_manifest.json、.dll 或 .pck。",
-                recoverySuggestionText: "请检查是否选错目录层级，确认压缩包内包含《杀戮尖塔2》Godot/C# Mod 文件。"
-            )
-        }
-
-        let folderName = sanitizeFolderName(tempInspect.manifest?.id ?? stagingRoot.lastPathComponent)
-        let targetDir = paths.modsLibraryDirectory.appendingPathComponent(folderName, isDirectory: true)
-        try SystemCommandRunner.cloneOrCopyItem(from: stagingRoot, to: targetDir)
-
-        var existingMods = try loadMods()
-        if let idx = existingMods.firstIndex(where: { $0.folderName == folderName }) {
-            existingMods[idx].isEnabled = true
-            try saveState(for: existingMods)
-            return existingMods[idx]
-        }
-
-        let fresh = inspectModDirectory(targetDir, savedState: [:])
-        existingMods.append(fresh)
-        try saveState(for: existingMods)
-        return fresh
+        return mod
     }
 
     public func deleteMod(_ mod: ModItem) throws {
@@ -170,6 +144,21 @@ public struct ModRepository: Sendable {
                     continue
                 }
 
+                if let minimum = mod.manifest?.minimumDependencyVersions?[normalizedDep],
+                   let comparison = ModVersion.compare(target.versionText, minimum), comparison == .orderedAscending {
+                    issues.append(ModValidationIssue(
+                        modID: mod.id, severity: .error,
+                        message: "前置依赖 \(target.displayName) 版本不足：\(target.versionText) < \(minimum)",
+                        recoveryHint: "请导入满足最低版本要求的前置 Mod。"
+                    ))
+                } else if let minimum = mod.manifest?.minimumDependencyVersions?[normalizedDep],
+                          ModVersion.compare(target.versionText, minimum) == nil {
+                    issues.append(ModValidationIssue(
+                        modID: mod.id, severity: .warning,
+                        message: "无法确认前置依赖 \(target.displayName) 是否满足 \(minimum)",
+                        recoveryHint: "请手动确认依赖版本兼容性。"
+                    ))
+                }
                 if !target.isEnabled {
                     issues.append(ModValidationIssue(
                         modID: mod.id,
@@ -269,8 +258,11 @@ public struct ModRepository: Sendable {
         )
     }
 
-    private func parseManifest(at url: URL) -> ModManifest? {
-        guard let data = try? Data(contentsOf: url),
+    func parseManifest(at url: URL) -> ModManifest? {
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true,
+              let size = values.fileSize, size <= 1024 * 1024,
+              let data = try? Data(contentsOf: url),
               let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
@@ -287,6 +279,13 @@ public struct ModRepository: Sendable {
         let description = raw["description"] as? String
         let gameVersion = (raw["game_version"] as? String) ?? (raw["min_game_version"] as? String)
         let dependencies = parseDependencies(from: raw["dependencies"])
+        var minimums: [String: String] = [:]
+        for dependency in raw["dependencies"] as? [[String: Any]] ?? [] {
+            if let id = (dependency["id"] as? String) ?? (dependency["mod_id"] as? String),
+               let version = dependency["min_version"] as? String, !version.isEmpty {
+                minimums[id.lowercased()] = version
+            }
+        }
 
         return ModManifest(
             id: id,
@@ -295,7 +294,8 @@ public struct ModRepository: Sendable {
             author: author,
             description: description,
             dependencies: dependencies,
-            gameVersion: gameVersion
+            gameVersion: gameVersion,
+            minimumDependencyVersions: minimums.isEmpty ? nil : minimums
         )
     }
 
@@ -317,34 +317,4 @@ public struct ModRepository: Sendable {
         return Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
-    private func resolveModRoot(in extractedDir: URL) -> URL {
-        let fm = FileManager.default
-        let items = (try? fm.contentsOfDirectory(
-            at: extractedDir,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        )) ?? []
-
-        let hasDirectModFiles = items.contains {
-            let ext = $0.pathExtension.lowercased()
-            return $0.lastPathComponent == GameConstants.modManifestFileName || ext == "dll" || ext == "pck"
-        }
-        if hasDirectModFiles {
-            return extractedDir
-        }
-
-        let subdirs = items.filter {
-            $0.lastPathComponent != "__MACOSX"
-                && ((try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false)
-        }
-        if subdirs.count == 1 {
-            return subdirs[0]
-        }
-        return extractedDir
-    }
-
-    private func sanitizeFolderName(_ raw: String) -> String {
-        let cleaned = raw.replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "_", options: .regularExpression)
-        return cleaned.isEmpty ? "mod-\(UUID().uuidString.prefix(6))" : cleaned
-    }
 }
