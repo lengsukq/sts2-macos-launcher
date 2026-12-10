@@ -67,12 +67,19 @@ if ! command -v dotnet >/dev/null 2>&1; then
     exit 1
 fi
 
-rm -rf "$ROOT/bridge/STS2MacBridge/bin" "$ROOT/bridge/STS2MacBridge/obj"
-mkdir -p "$WORK_TMP/bridge-obj" "$WORK_TMP/bridge-out" "$WORK_TMP/stubs"
+rm -rf "$ROOT/bridge/STS2MacBridge/bin" "$ROOT/bridge/STS2MacBridge/obj" \
+       "$ROOT/bridge/STS2AuthBridge/bin" "$ROOT/bridge/STS2AuthBridge/obj"
+mkdir -p "$WORK_TMP/bridge-obj" "$WORK_TMP/bridge-out" "$WORK_TMP/auth-obj" "$WORK_TMP/auth-out" "$WORK_TMP/stubs"
 dotnet build "$ROOT/bridge/STS2MacBridge/STS2MacBridge.csproj" \
     -c Release \
     -p:BaseIntermediateOutputPath="$WORK_TMP/bridge-obj/" \
     -o "$WORK_TMP/bridge-out" \
+    -v minimal
+
+dotnet build "$ROOT/bridge/STS2AuthBridge/STS2AuthBridge.csproj" \
+    -c Release \
+    -p:BaseIntermediateOutputPath="$WORK_TMP/auth-obj/" \
+    -o "$WORK_TMP/auth-out" \
     -v minimal
 
 "$ROOT/bridge/native-stubs/build-native-stubs.sh" "$WORK_TMP/stubs"
@@ -171,9 +178,12 @@ cp "$WORK_TMP/stubs/libsentry.macos.release.dylib" "$EMBED_ROOT/stubs/"
 cp "$WORK_TMP/stubs/libSentry.dylib" "$EMBED_ROOT/stubs/"
 cp "$WORK_TMP/stubs/libGodotFmod.stub.dylib" "$EMBED_ROOT/stubs/"
 cp "$WORK_TMP/stubs/libhostfxr_bridge.dylib" "$EMBED_ROOT/stubs/"
+cp "$WORK_TMP/stubs/sts2-dotnet-runner" "$EMBED_ROOT/stubs/"
+chmod +x "$EMBED_ROOT/stubs/sts2-dotnet-runner"
 
-# 3d. MIT Component #4: Pure-MIT STS2MacBridge.dll
+# 3d. MIT Component #4: Pure-MIT STS2MacBridge.dll & STS2AuthBridge.dll
 cp "$WORK_TMP/bridge-out/STS2MacBridge.dll" "$EMBED_ROOT/bridge/STS2MacBridge.dll"
+cp "$WORK_TMP/auth-out/STS2AuthBridge.dll" "$EMBED_ROOT/bridge/STS2AuthBridge.dll"
 
 # 3e. Portable relative-path manifest (MIT core only; Spine & full FMOD fetched in-app to user dir)
 python3 - "$EMBED_ROOT/bridge-runtime-manifest.json" \
@@ -197,6 +207,8 @@ manifest = {
     "steamApiDylibPath": None,
     "hostfxrBridgeDylibPath": "stubs/libhostfxr_bridge.dylib",
     "bridgeDllPath": "bridge/STS2MacBridge.dll",
+    "authBridgeDllPath": "bridge/STS2AuthBridge.dll",
+    "dotnetRunnerPath": "stubs/sts2-dotnet-runner",
     "builtAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
 with open(out_path, "w", encoding="utf-8") as f:
@@ -227,6 +239,7 @@ while IFS= read -r -d '' dylib; do
     codesign --force --sign - "$dylib" 2>/dev/null
 done < <(find "$EMBED_ROOT" -type f -name "*.dylib" -print0)
 
+codesign --force --sign - "$EMBED_ROOT/stubs/sts2-dotnet-runner" 2>/dev/null
 codesign --force --deep --sign - "$EMBED_ROOT/godot-template/macos_template.app" 2>/dev/null
 codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/$APP_NAME" 2>/dev/null
 codesign --force --sign - "$APP_BUNDLE" 2>/dev/null
@@ -259,8 +272,8 @@ cat > "$DMG_STAGE/首次打开说明.txt" <<'TXT'
    首次打开启动器后，点击首页「一键下载扩展」，应用会直接从官方上游源自动拉取
    Spine 4.2 骨骼扩展与 FMOD 2.03.06 音频库至你的本地用户目录。
 
-4. 自主导入游戏包并启动：
-   将你本机合法持有的 Windows 版《杀戮尖塔2》目录或 .zip 压缩包
+4. 导入游戏包并启动：
+   将本地已有的 Windows 版《杀戮尖塔2》目录或 .zip 压缩包
    拖入启动器窗口，点击「启动游戏」即可原生游玩。
 
 5. 游戏内性能与快捷悬浮窗：
@@ -268,10 +281,8 @@ cat > "$DMG_STAGE/首次打开说明.txt" <<'TXT'
    - 按 Shift+F9：展开/收起详情面板与快速结束游戏按钮
    - 拖动悬浮窗顶部可自由调整位置并自动记忆
 
-免责声明：
-   本工具为非官方开源跨平台兼容启动器，与 Mega Crit Games 无关联；
-   不包含任何游戏文件，亦不内置任何绕过 DRM 或正版校验功能。
-   用户须自行确保所导入游戏文件的合法授权与合规来源，并自行承担相关责任。
+使用说明：
+   本工具为非官方开源跨平台兼容启动器，仅供技术爱好者学习与研究使用，不包含任何游戏文件。
 TXT
 
 rm -f "$DMG_PATH"

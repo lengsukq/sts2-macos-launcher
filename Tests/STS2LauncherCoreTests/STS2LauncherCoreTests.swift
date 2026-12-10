@@ -986,6 +986,401 @@ struct STS2LauncherCoreTests {
         }
         #expect(junkFiles.isEmpty)
     }
+
+    @Test("崩溃诊断精准归因缺失 libsteam_api.dylib 且不对 Sentry 禁用桩与桥接 Steam 提示误报")
+    func testCrashDiagnosticsDistinguishesMissingSteamFromSentryStubAndStartupHook() {
+        let diag = CrashDiagnostics()
+        let entries = [
+            LogEntry(source: .stderr, level: .error, message: "ERROR: GDExtension initialization function 'sentry_gdextension_init' returned an error."),
+            LogEntry(source: .stderr, level: .error, message: "ERROR: Error loading extension: 'res://addons/sentry/sentry.gdextension'."),
+            LogEntry(source: .stdout, level: .info, message: "SentryGodotInitializer: Sentry GDExtension not loaded in this process; skipping. If you see this in a running game (not during project export or IDE script analysis), check Godot's log for extension load failures."),
+            LogEntry(source: .stderr, level: .warning, message: "[STS2MacBridge] Could not locate libsteam_api.dylib for native import 'steam_api64'."),
+            LogEntry(source: .stderr, level: .error, message: "[ERROR] Steamworks initialization threw an exception: System.DllNotFoundException: Unable to load shared library 'steam_api64'"),
+            LogEntry(source: .stderr, level: .error, message: "[ERROR] Failed to initialize Steam! Attempting to show error popup")
+        ]
+
+        let findings = diag.analyze(exitCode: 0, entries: entries)
+        #expect(findings.count == 1)
+        #expect(findings.first?.id == "steam-init")
+        #expect(findings.first?.severity == .error)
+        #expect(!findings.contains { $0.id == "startup-hook-error" })
+        #expect(!findings.contains { $0.id == "middleware-error" })
+
+        // Real libsentry dlopen failure must still be detected by middleware-error.
+        let brokenSentryFindings = diag.analyze(exitCode: 1, entries: [
+            LogEntry(source: .stderr, level: .error, message: "ERROR: Can't open dynamic library: /tmp/libsentry.macos.release.dylib")
+        ])
+        #expect(brokenSentryFindings.contains { $0.id == "middleware-error" })
+    }
+
+    @Test("BridgeRuntimeInspector.inspectSteamApiDylib 与 RuntimeStager 校验 arm64 架构并跳过 x86_64/非 Mach-O 库")
+    func testSteamApiDylibArchitectureInspectionAndStagingGuard() throws {
+        let root = try makeTempDirectory(name: "steam-arch-check")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let arm64Dylib = root.appendingPathComponent("arm64/libsteam_api.dylib")
+        let x64Dylib = root.appendingPathComponent("x64/libsteam_api.dylib")
+        let fakeDll = root.appendingPathComponent("win/steam_api64.dll")
+        try compileMinimalMachO(at: arm64Dylib, isDylib: true, arch: "arm64")
+        try compileMinimalMachO(at: x64Dylib, isDylib: true, arch: "x86_64")
+        try writeText("MZ_WINDOWS_PE_NOT_MACHO", to: fakeDll)
+
+        let armResult = BridgeRuntimeInspector.inspectSteamApiDylib(atPath: arm64Dylib.path)
+        #expect(armResult.exists)
+        #expect(armResult.hasArm64)
+        #expect(armResult.architectures == ["arm64"])
+
+        let x64Result = BridgeRuntimeInspector.inspectSteamApiDylib(atPath: x64Dylib.path)
+        #expect(x64Result.exists)
+        #expect(!x64Result.hasArm64)
+        #expect(x64Result.architectures == ["x86_64"])
+
+        let fakeResult = BridgeRuntimeInspector.inspectSteamApiDylib(atPath: fakeDll.path)
+        #expect(fakeResult.exists)
+        #expect(!fakeResult.hasArm64)
+        #expect(fakeResult.architectures.isEmpty)
+
+        let missingResult = BridgeRuntimeInspector.inspectSteamApiDylib(atPath: root.appendingPathComponent("missing.dylib").path)
+        #expect(!missingResult.exists)
+        #expect(!missingResult.hasArm64)
+
+        // Staging with an x86_64-only customSteamApiDylibPath (and no runtime fallback) must skip it with warning.
+        let bridgeRoot = try buildSyntheticBridgeRuntime(
+            at: root.appendingPathComponent("bridge", isDirectory: true),
+            writeManifest: false
+        )
+        try? FileManager.default.removeItem(at: bridgeRoot.appendingPathComponent("steam"))
+
+        let paths = LauncherPaths(
+            baseDirectory: root.appendingPathComponent("launcher-base", isDirectory: true),
+            gameUserDataDirectory: root.appendingPathComponent("game-user", isDirectory: true)
+        )
+        let runtimeInfo = BridgeRuntimeInspector().inspect(paths: paths, customRootPath: bridgeRoot.path)
+        #expect(runtimeInfo.isLaunchReady)
+
+        let winDir = root.appendingPathComponent("win-payload", isDirectory: true)
+        try writeText("PCK_DATA", to: winDir.appendingPathComponent("SlayTheSpire2.pck"))
+        let winData = winDir.appendingPathComponent("data_sts2_windows_x86_64", isDirectory: true)
+        try FileManager.default.createDirectory(at: winData, withIntermediateDirectories: true)
+        try makeSyntheticPE32Plus(machine: PEAssemblyArchPatcher.machineAMD64, ilOnly: true)
+            .write(to: winData.appendingPathComponent("sts2.dll"))
+
+        let winInfo = try WindowsPayloadInspector().inspectDirectory(at: winDir)
+        var config = LaunchConfiguration()
+        config.customSteamApiDylibPath = x64Dylib.path
+
+        let report = try RuntimeStager().stage(
+            windowsPayload: winInfo,
+            bridgeRuntime: runtimeInfo,
+            enabledMods: [],
+            configuration: config,
+            paths: paths,
+            skipCodeSign: true
+        )
+        #expect(!report.steamApiLinked)
+        #expect(report.warnings.contains { $0.contains("arm64") && $0.contains("x86_64") })
+    }
+
+    @Test("SteamKeychainStore 能够安全读写、更新与删除 Steam 刷新令牌")
+    func testSteamKeychainStoreRoundtrip() throws {
+        let store = SteamKeychainStore(service: "io.github.lengsukq.sts2-macos-launcher.test.\(UUID().uuidString)")
+        let account = "test_steam_user_\(UUID().uuidString.prefix(8))"
+        defer { store.delete(accountName: account) }
+
+        #expect(store.load(accountName: account) == nil)
+
+        let first = SteamSecretCredentials(accountName: account, refreshToken: "refresh-token-v1", guardData: "guard-v1")
+        try store.save(first)
+        #expect(store.load(accountName: account) == first)
+
+        let updated = SteamSecretCredentials(accountName: account, refreshToken: "refresh-token-v2", guardData: nil)
+        try store.save(updated)
+        #expect(store.load(accountName: account) == updated)
+
+        store.delete(accountName: account)
+        #expect(store.load(accountName: account) == nil)
+    }
+
+    @Test("SteamKit2 认证依赖下载、BridgeRuntime 检测、Staged 部署与无拥有权拦截")
+    func testSteamKitAuthDepsDownloadInspectionAndStaging() async throws {
+        let root = try makeTempDirectory(name: "steamkit-staging")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fm = FileManager.default
+        let bridgeRoot = try buildSyntheticBridgeRuntime(
+            at: root.appendingPathComponent("bridge", isDirectory: true),
+            writeManifest: false
+        )
+        try? fm.removeItem(at: bridgeRoot.appendingPathComponent("steam"))
+
+        let execTmp = root.appendingPathComponent(".arm-runner")
+        try compileMinimalMachO(at: execTmp, isDylib: false, arch: "arm64")
+        let runnerURL = bridgeRoot.appendingPathComponent("stubs/\(GameConstants.dotnetRunnerExecutableName)")
+        try fm.copyItem(at: execTmp, to: runnerURL)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runnerURL.path)
+        try writeText("AUTH_BRIDGE_IL", to: bridgeRoot.appendingPathComponent("bridge/\(GameConstants.authBridgeAssemblyFileName)"))
+
+        // Build synthetic .nupkg archives for SteamKit2 dependencies
+        var packageURLs: [String: URL] = [:]
+        for spec in UpstreamExtensionSources.steamKitNuGetPackages {
+            let pkgSrc = root.appendingPathComponent("pkg-\(spec.packageID)", isDirectory: true)
+            let dllDest = pkgSrc.appendingPathComponent(spec.assemblyPathInsideNupkg)
+            try writeText("IL_\(spec.outputFileName)", to: dllDest)
+            let zipURL = root.appendingPathComponent("\(spec.packageID).nupkg.zip")
+            let zipRes = try SystemCommandRunner.run(
+                executablePath: "/usr/bin/ditto",
+                arguments: ["-c", "-k", "--sequesterRsrc", pkgSrc.path, zipURL.path]
+            )
+            #expect(zipRes.exitCode == 0)
+            packageURLs[spec.packageID] = zipURL
+        }
+
+        let paths = LauncherPaths(
+            baseDirectory: root.appendingPathComponent("launcher-base", isDirectory: true),
+            gameUserDataDirectory: root.appendingPathComponent("game-user", isDirectory: true)
+        )
+        let installedDeps = try await BridgeExtensionDownloader().downloadAndInstallAuthDependencies(
+            into: paths,
+            customRootPath: bridgeRoot.path,
+            packageURLsOverride: packageURLs
+        )
+        #expect(installedDeps.count == GameConstants.steamKitAuthRequiredDlls.count)
+
+        let runtimeInfo = BridgeRuntimeInspector().inspect(paths: paths, customRootPath: bridgeRoot.path)
+        #expect(runtimeInfo.hasSteamKitDeps)
+        #expect(runtimeInfo.authBridgeDllPath != nil)
+        #expect(runtimeInfo.dotnetRunnerPath != nil)
+
+        let winDir = root.appendingPathComponent("win-payload", isDirectory: true)
+        try writeText("PCK_DATA", to: winDir.appendingPathComponent("SlayTheSpire2.pck"))
+        let winData = winDir.appendingPathComponent("data_sts2_windows_x86_64", isDirectory: true)
+        try fm.createDirectory(at: winData, withIntermediateDirectories: true)
+        try makeSyntheticPE32Plus(machine: PEAssemblyArchPatcher.machineAMD64, ilOnly: true)
+            .write(to: winData.appendingPathComponent("sts2.dll"))
+        let winInfo = try WindowsPayloadInspector().inspectDirectory(at: winDir)
+
+        // 1) Verified account owning AppID 2868840 -> enables SteamKit2 runtime auth deployment
+        var ownedConfig = LaunchConfiguration()
+        ownedConfig.steamAuthMode = .steamKit2
+        ownedConfig.steamAccount = SteamAuthSession(
+            accountName: "player1",
+            steamId: 76561198000000001,
+            personaName: "Player One",
+            ownsApp: true
+        )
+
+        let ownedReport = try RuntimeStager().stage(
+            windowsPayload: winInfo,
+            bridgeRuntime: runtimeInfo,
+            enabledMods: [],
+            configuration: ownedConfig,
+            paths: paths,
+            skipCodeSign: true
+        )
+        #expect(!ownedReport.steamApiLinked)
+        #expect(ownedReport.steamKitAuthEnabled)
+
+        let stagedData = URL(fileURLWithPath: ownedReport.stagedAppPath)
+            .appendingPathComponent("Contents/Resources/\(GameConstants.macDataDirectoryName)", isDirectory: true)
+        for dll in GameConstants.steamKitAuthRequiredDlls {
+            #expect(fm.fileExists(atPath: stagedData.appendingPathComponent(dll).path))
+        }
+        let depsText = try String(contentsOf: stagedData.appendingPathComponent("sts2.deps.json"), encoding: .utf8)
+        #expect(depsText.contains("SteamKit2.dll"))
+
+        let env = GameProcessRunner.buildLaunchEnvironment(
+            baseEnvironment: [:],
+            stagedReport: ownedReport,
+            configuration: ownedConfig,
+            paths: paths,
+            steamAuthSessionFilePath: "/tmp/ephemeral-auth.json"
+        )
+        #expect(env["STS2_BRIDGE_STEAM_AUTH_FILE"] == "/tmp/ephemeral-auth.json")
+
+        // 2) Account WITHOUT AppID 2868840 ownership -> must NOT enable SteamKit2 mode
+        var unownedConfig = LaunchConfiguration()
+        unownedConfig.steamAuthMode = .steamKit2
+        unownedConfig.steamAccount = SteamAuthSession(
+            accountName: "player2",
+            steamId: 76561198000000002,
+            personaName: "Player Two",
+            ownsApp: false
+        )
+
+        let unownedReport = try RuntimeStager().stage(
+            windowsPayload: winInfo,
+            bridgeRuntime: runtimeInfo,
+            enabledMods: [],
+            configuration: unownedConfig,
+            paths: paths,
+            skipCodeSign: true
+        )
+        #expect(!unownedReport.steamKitAuthEnabled)
+        #expect(unownedReport.warnings.contains { $0.contains("2868840") })
+    }
+
+    @Test("测试跳过 Steam 验证模式忽略 dylib 与未授权账号、不部署 Steam 组件并注入跳过环境变量")
+    func testTestSkipSteamVerificationModeStagingAndEnvironment() throws {
+        let root = try makeTempDirectory(name: "test-skip-steam-staging")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fm = FileManager.default
+        let bridgeRoot = try buildSyntheticBridgeRuntime(
+            at: root.appendingPathComponent("bridge", isDirectory: true),
+            writeManifest: false
+        )
+
+        // SteamKit2 deps are present and ready, and an arm64 libsteam_api.dylib
+        // is discoverable: test-skip mode must ignore both.
+        for dll in GameConstants.steamKitAuthRequiredDlls {
+            try writeText("AUTH_DEP_IL", to: bridgeRoot.appendingPathComponent("auth-deps/\(dll)"))
+        }
+        let paths = LauncherPaths(
+            baseDirectory: root.appendingPathComponent("launcher-base", isDirectory: true),
+            gameUserDataDirectory: root.appendingPathComponent("game-user", isDirectory: true)
+        )
+        let runtimeInfo = BridgeRuntimeInspector().inspect(paths: paths, customRootPath: bridgeRoot.path)
+        #expect(runtimeInfo.hasSteamKitDeps)
+
+        let winDir = root.appendingPathComponent("win-payload", isDirectory: true)
+        try writeText("PCK_DATA", to: winDir.appendingPathComponent("SlayTheSpire2.pck"))
+        let winData = winDir.appendingPathComponent("data_sts2_windows_x86_64", isDirectory: true)
+        try fm.createDirectory(at: winData, withIntermediateDirectories: true)
+        try makeSyntheticPE32Plus(machine: PEAssemblyArchPatcher.machineAMD64, ilOnly: true)
+            .write(to: winData.appendingPathComponent("sts2.dll"))
+        let winInfo = try WindowsPayloadInspector().inspectDirectory(at: winDir)
+
+        var config = LaunchConfiguration()
+        config.steamAuthMode = .testSkipSteamVerification
+        config.customSteamApiDylibPath = bridgeRoot.appendingPathComponent("steam/libsteam_api.dylib").path
+        config.steamAccount = SteamAuthSession(
+            accountName: "player2",
+            steamId: 76561198000000002,
+            personaName: "Player Two",
+            ownsApp: false
+        )
+
+        let report = try RuntimeStager().stage(
+            windowsPayload: winInfo,
+            bridgeRuntime: runtimeInfo,
+            enabledMods: [],
+            configuration: config,
+            paths: paths,
+            skipCodeSign: true
+        )
+        #expect(report.steamVerificationSkipped)
+        #expect(!report.steamApiLinked)
+        #expect(!report.steamKitAuthEnabled)
+        #expect(report.warnings.contains { $0.contains("测试模式") && $0.contains("跳过") })
+
+        let stagedApp = URL(fileURLWithPath: report.stagedAppPath)
+        let stagedFrameworks = stagedApp.appendingPathComponent("Contents/Frameworks", isDirectory: true)
+        let stagedData = stagedApp.appendingPathComponent(
+            "Contents/Resources/\(GameConstants.macDataDirectoryName)", isDirectory: true)
+        for steamName in ["libsteam_api.dylib", "libsteam_api64.dylib"] {
+            #expect(!fm.fileExists(atPath: stagedFrameworks.appendingPathComponent(steamName).path))
+            #expect(!fm.fileExists(atPath: stagedData.appendingPathComponent(steamName).path))
+        }
+        for dll in GameConstants.steamKitAuthRequiredDlls {
+            #expect(!fm.fileExists(atPath: stagedData.appendingPathComponent(dll).path))
+        }
+        let depsText = try String(contentsOf: stagedData.appendingPathComponent("sts2.deps.json"), encoding: .utf8)
+        #expect(!depsText.contains("SteamKit2.dll"))
+
+        let env = GameProcessRunner.buildLaunchEnvironment(
+            baseEnvironment: [:],
+            stagedReport: report,
+            configuration: config,
+            paths: paths
+        )
+        #expect(env[GameConstants.bridgeSkipSteamVerificationEnvVar] == "1")
+        #expect(env["STS2_BRIDGE_STEAM_AUTH_FILE"] == nil)
+        #expect(env["STS2_BRIDGE_STEAM_DYLIB"] == nil)
+
+        // A skip flag inherited from the parent environment must be stripped
+        // when the staged report is not in test-skip mode.
+        var nonSkipReport = LaunchConfiguration()
+        nonSkipReport.steamAuthMode = .auto
+        let plainReport = StagingReport(
+            stagedAppPath: report.stagedAppPath,
+            stagedExecutablePath: report.stagedExecutablePath,
+            windowsPayloadID: report.windowsPayloadID,
+            windowsSts2Sha256: report.windowsSts2Sha256,
+            targetPckPath: report.targetPckPath,
+            copiedManagedDlls: report.copiedManagedDlls,
+            preservedMacNativeCount: report.preservedMacNativeCount,
+            deployedModIDs: report.deployedModIDs,
+            wroteSteamAppID: report.wroteSteamAppID,
+            didAdHocSign: report.didAdHocSign,
+            warnings: []
+        )
+        let strippedEnv = GameProcessRunner.buildLaunchEnvironment(
+            baseEnvironment: [GameConstants.bridgeSkipSteamVerificationEnvVar: "1"],
+            stagedReport: plainReport,
+            configuration: nonSkipReport,
+            paths: paths
+        )
+        #expect(strippedEnv[GameConstants.bridgeSkipSteamVerificationEnvVar] == nil)
+        #expect(!plainReport.steamVerificationSkipped)
+    }
+
+    @Test("SteamAuthMode 测试模式配置可编解码且旧配置缺字段仍默认自动")
+    func testSteamAuthModeTestSkipConfigRoundtripAndLegacyDefault() throws {
+        var config = LaunchConfiguration()
+        config.steamAuthMode = .testSkipSteamVerification
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(config)
+        let text = try #require(String(data: data, encoding: .utf8))
+        #expect(text.contains("test_skip_steam_verification"))
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(LaunchConfiguration.self, from: data)
+        #expect(decoded.steamAuthMode == .testSkipSteamVerification)
+        #expect(decoded.steamAuthMode.skipsSteamVerification)
+        #expect(SteamAuthMode.auto.skipsSteamVerification == false)
+
+        let legacy = try #require(#"{"payloads":[]}"#.data(using: .utf8))
+        let legacyDecoded = try decoder.decode(LaunchConfiguration.self, from: legacy)
+        #expect(legacyDecoded.steamAuthMode == .auto)
+    }
+
+    @Test("崩溃诊断能识别测试跳过模式标记且不误报成功启动")
+    func testCrashDiagnosticsRecognizesTestSkipModeMarker() {
+        let diag = CrashDiagnostics()
+        let findings = diag.analyze(exitCode: 1, entries: [
+            LogEntry(source: .stdout, level: .info, message: "[STS2MacBridge] TEST MODE: Steam verification skipped (STS2_BRIDGE_SKIP_STEAM_VERIFICATION=1); NGame.InitializePlatform -> true without contacting Steam."),
+            LogEntry(source: .stderr, level: .error, message: "[ERROR] Steamworks.NET: System.DllNotFoundException: Unable to load shared library 'steam_api64'")
+        ])
+
+        let steamFinding = findings.first { $0.id == "steam-init" }
+        #expect(steamFinding != nil)
+        #expect(steamFinding?.title.contains("测试模式") == true)
+        #expect(steamFinding?.recoveryAction.contains("测试跳过模式") == true)
+        #expect(!findings.contains { $0.id == "startup-hook-error" })
+
+        // Marker alone (successful boot) must not produce a steam-init finding.
+        let cleanFindings = diag.analyze(exitCode: 0, entries: [
+            LogEntry(source: .stdout, level: .info, message: "[STS2MacBridge] TEST MODE: Steam verification skipped (STS2_BRIDGE_SKIP_STEAM_VERIFICATION=1); NGame.InitializePlatform -> true without contacting Steam.")
+        ])
+        #expect(!cleanFindings.contains { $0.id == "steam-init" })
+    }
+
+    @Test("崩溃诊断能识别 SteamKit2 验证拒绝且不误报 StartupHook 异常")
+    func testCrashDiagnosticsDetectsSteamKitRejectionWithoutFalsePositive() {
+        let diag = CrashDiagnostics()
+        let findings = diag.analyze(exitCode: 1, entries: [
+            LogEntry(source: .stderr, level: .error, message: "[STS2MacBridge] SteamKit2 verification rejected launch: Steam account 'demo' does not appear to own AppID 2868840.")
+        ])
+
+        let steamFinding = findings.first { $0.id == "steam-init" }
+        #expect(steamFinding != nil)
+        #expect(steamFinding?.severity == .error)
+        #expect(steamFinding?.title.contains("SteamKit2") == true)
+        #expect(!findings.contains { $0.id == "startup-hook-error" })
+    }
 }
 
 private final class ProgressRecorder: @unchecked Sendable {

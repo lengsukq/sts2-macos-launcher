@@ -17,6 +17,8 @@ private struct BridgeRuntimeManifestFile: Decodable {
     let steamApiDylibPath: String?
     let hostfxrBridgeDylibPath: String?
     let bridgeDllPath: String?
+    let authBridgeDllPath: String?
+    let dotnetRunnerPath: String?
 }
 
 public struct BridgeRuntimeInspector: Sendable {
@@ -127,6 +129,21 @@ public struct BridgeRuntimeInspector: Sendable {
             ?? bundledRootURL.flatMap { existingResolvedPath(bundledManifest?.bridgeDllPath, relativeTo: $0) }
             ?? bundledRootURL.flatMap { existingPath($0.appendingPathComponent("bridge/\(GameConstants.bridgeAssemblyFileName)")) }
 
+        let authBridgeDllPath = existingResolvedPath(userManifest?.authBridgeDllPath, relativeTo: userRootURL)
+            ?? existingPath(userRootURL.appendingPathComponent("bridge/\(GameConstants.authBridgeAssemblyFileName)"))
+            ?? existingPath(userRootURL.appendingPathComponent(GameConstants.authBridgeAssemblyFileName))
+            ?? bundledRootURL.flatMap { existingResolvedPath(bundledManifest?.authBridgeDllPath, relativeTo: $0) }
+            ?? bundledRootURL.flatMap { existingPath($0.appendingPathComponent("bridge/\(GameConstants.authBridgeAssemblyFileName)")) }
+
+        let dotnetRunnerPath = existingResolvedPath(userManifest?.dotnetRunnerPath, relativeTo: userRootURL)
+            ?? existingPath(userRootURL.appendingPathComponent("stubs/\(GameConstants.dotnetRunnerExecutableName)"))
+            ?? bundledRootURL.flatMap { existingResolvedPath(bundledManifest?.dotnetRunnerPath, relativeTo: $0) }
+            ?? bundledRootURL.flatMap { existingPath($0.appendingPathComponent("stubs/\(GameConstants.dotnetRunnerExecutableName)")) }
+
+        let userAuthDeps = discoverAuthDepsDlls(in: userRootURL)
+        let bundledAuthDeps = bundledRootURL.map { discoverAuthDepsDlls(in: $0) } ?? []
+        let authDepsDllPaths = !userAuthDeps.isEmpty ? userAuthDeps : bundledAuthDeps
+
         let explicitFmodMode: String? = (userHasRealFmod || !userDiscoveredDylibs.isEmpty)
             ? nil
             : (nonEmpty(userManifest?.fmodMode) ?? nonEmpty(bundledManifest?.fmodMode))
@@ -175,6 +192,9 @@ public struct BridgeRuntimeInspector: Sendable {
             sentryDepDylibPath: sentryDepDylibPath,
             steamApiDylibPath: steamApiDylibPath,
             bridgeDllPath: bridgeDllPath,
+            authBridgeDllPath: authBridgeDllPath,
+            dotnetRunnerPath: dotnetRunnerPath,
+            authDepsDllPaths: authDepsDllPaths,
             components: components
         )
     }
@@ -592,6 +612,21 @@ public struct BridgeRuntimeInspector: Sendable {
         FileManager.default.fileExists(atPath: url.path) ? url.path : nil
     }
 
+    private func discoverAuthDepsDlls(in rootURL: URL) -> [String] {
+        let dir = rootURL.appendingPathComponent(GameConstants.steamAuthDepsDirectoryName, isDirectory: true)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        return entries
+            .filter { $0.pathExtension.lowercased() == "dll" }
+            .map(\.path)
+            .sorted()
+    }
+
     private func discoverGodotTemplateApp(in rootURL: URL) -> String? {
         let fm = FileManager.default
         let templateDir = rootURL.appendingPathComponent("godot-template", isDirectory: true)
@@ -809,6 +844,27 @@ public struct BridgeRuntimeInspector: Sendable {
         }
 
         return nil
+    }
+
+    /// Parses Mach-O single-arch and Fat/Universal headers directly in Swift so end-user Macs
+    /// without Xcode Command Line Tools never trigger a `/usr/bin/lipo` install prompt.
+    public static func inspectMachOArchitectures(at fileURL: URL) -> [String] {
+        detectArchitectures(of: fileURL)
+    }
+
+    public static func inspectSteamApiDylib(atPath rawPath: String) -> SteamApiDylibInspection {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return SteamApiDylibInspection(path: "", exists: false, architectures: [])
+        }
+        let expandedPath = (trimmed as NSString).expandingTildeInPath
+        let url = URL(fileURLWithPath: expandedPath).standardizedFileURL
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+            return SteamApiDylibInspection(path: url.path, exists: false, architectures: [])
+        }
+        let architectures = detectArchitectures(of: url)
+        return SteamApiDylibInspection(path: url.path, exists: true, architectures: architectures)
     }
 
     /// Parses Mach-O single-arch and Fat/Universal headers directly in Swift so end-user Macs

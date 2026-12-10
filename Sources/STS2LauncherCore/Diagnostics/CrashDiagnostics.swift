@@ -26,7 +26,13 @@ public struct CrashDiagnostics: Sendable {
         "orphan stringname:",
         "loading resource:",
         "found hostfxr:",
-        "loaded assembly:"
+        "loaded assembly:",
+        "sentrygodotinitializer: sentry gdextension not loaded in this process"
+    ]
+
+    private static let benignLineSubstrings: [String] = [
+        "sentry_gdextension_init",
+        "error loading extension: 'res://addons/sentry/sentry.gdextension'"
     ]
 
     public init() {}
@@ -74,11 +80,20 @@ public struct CrashDiagnostics: Sendable {
 
         if let hit = firstExplicitErrorLine(in: processEntries, patterns: [
             "failed to load startup hook"
-        ]) ?? firstComponentErrorLine(in: processEntries, patterns: [
-            "DOTNET_STARTUP_HOOKS",
-            "StartupHook",
-            "STS2MacBridge"
-        ]) {
+        ]) ?? firstComponentErrorLine(
+            in: processEntries,
+            patterns: [
+                "DOTNET_STARTUP_HOOKS",
+                "StartupHook",
+                "STS2MacBridge"
+            ],
+            excluding: [
+                "libsteam_api",
+                "steam_api64",
+                "steam_api",
+                "SteamKit2"
+            ]
+        ) {
             findings.append(DiagnosticFinding(
                 id: "startup-hook-error",
                 severity: .error,
@@ -196,22 +211,62 @@ public struct CrashDiagnostics: Sendable {
         }
 
         if let hit = firstComponentErrorLine(in: processEntries, patterns: [
+            "SteamKit2 verification rejected",
+            "SteamKit2",
             "SteamInitializer",
             "SteamAPI_Init",
             "SteamAPI.Init",
             "SteamClient",
             "libsteam_api",
             "steam_api64",
+            "steam_api",
             "steam_appid",
             "Failed to initialize Steam"
         ]) {
+            let lowerHit = hit.lowercased()
+            let allSteamText = processEntries
+                .filter { $0.message.localizedCaseInsensitiveContains("steam") }
+                .map { $0.message.lowercased() }
+                .joined(separator: "\n")
+            let isSteamKitRejection = lowerHit.contains("steamkit2")
+                || allSteamText.contains("steamkit2 verification rejected")
+            let isMissingOrUnloadableDylib = !isSteamKitRejection && (lowerHit.contains("libsteam_api")
+                || lowerHit.contains("steam_api64")
+                || lowerHit.contains("unable to load shared library 'steam_api")
+                || allSteamText.contains("could not locate libsteam_api.dylib")
+                || allSteamText.contains("unable to load shared library 'steam_api")
+                || allSteamText.contains("nativelibrary.tryload failed"))
+            let isFatalInitFailure = isSteamKitRejection
+                || isMissingOrUnloadableDylib
+                || allSteamText.contains("failed to initialize steam")
+                || allSteamText.contains("dllnotfoundexception")
+
+            // Emitted by bridge/STS2MacBridge/Patches/TestSteamSkipBridge.cs; keep in sync.
+            let isTestSkipMode = allSteamText.contains("test mode: steam verification skipped")
+
+            let title: String
+            let recoveryAction: String
+            if isTestSkipMode {
+                title = "测试模式下 Steamworks 调用失败（Steam 验证已跳过）"
+                recoveryAction = "当前为测试跳过模式，未接入 Steam，Steam 联机、成就、创意工坊等功能不可用，游戏内少数路径调用 Steamworks 时可能报错。如需完整功能，请在设置中切回自动、本地 Steam 客户端或 SteamKit2 模式。"
+            } else if isSteamKitRejection {
+                title = "SteamKit2 账号验证或正版拥有权校验未通过"
+                recoveryAction = "请确认网络连接正常，并在启动器中重新登录已拥有《杀戮尖塔2》(AppID 2868840) 的 Steam 账号。"
+            } else if isMissingOrUnloadableDylib {
+                title = "缺少或无法加载 macOS libsteam_api.dylib"
+                recoveryAction = "请在“设置 (⌘,)”中选择包含 arm64 架构的官方 macOS libsteam_api.dylib（同时启动 Steam 客户端），或在设置中登录你的 Steam 账号使用 SteamKit2 验证。"
+            } else {
+                title = "Steamworks 初始化相关日志/错误"
+                recoveryAction = "请确认本地 Steam 客户端已启动并登录对应账号、已开启写入 steam_appid.txt (2868840)，且设置的官方 macOS libsteam_api.dylib 路径有效。"
+            }
+
             findings.append(DiagnosticFinding(
                 id: "steam-init",
-                severity: .warning,
+                severity: isFatalInitFailure ? .error : .warning,
                 category: "Steam 初始化",
-                title: "Steamworks 初始化相关日志/错误",
+                title: title,
                 evidence: hit,
-                recoveryAction: "请确认本地 Steam 客户端已启动、已写入 steam_appid.txt (2868840)，并在设置中配置了有效的官方 macOS libsteam_api.dylib 路径。"
+                recoveryAction: recoveryAction
             ))
         }
 
@@ -277,11 +332,19 @@ public struct CrashDiagnostics: Sendable {
 
     /// Matches component-specific lines only when accompanied by an error level or explicit error indicator,
     /// avoiding false positives on normal verbose startup/resource/shutdown messages.
-    private func firstComponentErrorLine(in entries: [LogEntry], patterns: [String]) -> String? {
+    private func firstComponentErrorLine(
+        in entries: [LogEntry],
+        patterns: [String],
+        excluding excludedPatterns: [String] = []
+    ) -> String? {
         for entry in entries {
             let line = entry.message
             let trimmedLower = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if Self.benignLinePrefixes.contains(where: { trimmedLower.hasPrefix($0) }) {
+            if Self.benignLinePrefixes.contains(where: { trimmedLower.hasPrefix($0) })
+                || Self.benignLineSubstrings.contains(where: { trimmedLower.contains($0) }) {
+                continue
+            }
+            if excludedPatterns.contains(where: { line.localizedCaseInsensitiveContains($0) }) {
                 continue
             }
 

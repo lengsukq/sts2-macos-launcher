@@ -53,6 +53,26 @@ struct STS2PoCCLI {
                 let info = bridgeInspector.inspect(paths: paths, customRootPath: customRoot)
                 printBridgeRuntime(info)
 
+            case "fetch-auth-deps":
+                let options = parseFlagArguments(Array(args.dropFirst()))
+                let customRoot: String? = options["--bridge"]
+                    ?? (args.count >= 2 && !args[1].hasPrefix("--") ? args[1] : nil)
+                let downloader = BridgeExtensionDownloader()
+                let installed = try await downloader.downloadAndInstallAuthDependencies(
+                    into: paths,
+                    customRootPath: customRoot
+                ) { progress in
+                    let pct = Int(progress.fractionCompleted * 100)
+                    print("[\(pct)%] [\(progress.stage)] \(progress.detail)")
+                }
+                print("\nSteamKit2 认证组件安装完成（\(installed.count) 个 DLL）：")
+                for path in installed {
+                    print("  \(path)")
+                }
+                print("")
+                let info = bridgeInspector.inspect(paths: paths, customRootPath: customRoot)
+                printBridgeRuntime(info)
+
             case "inspect-win":
                 guard args.count >= 2 else {
                     fail("用法：sts2-poc inspect-win <windows-dir-or-zip>")
@@ -64,7 +84,10 @@ struct STS2PoCCLI {
             case "stage":
                 let options = parseFlagArguments(Array(args.dropFirst()))
                 guard let winPath = options["--win"] else {
-                    fail("用法：sts2-poc stage --win <windows-dir-or-zip> [--bridge <dir>] [--steam-api <libsteam_api.dylib>] [--driver auto|metal|vulkan|opengl3] [--no-mods]")
+                    fail("用法：sts2-poc stage --win <windows-dir-or-zip> [--bridge <dir>] [--steam-api <libsteam_api.dylib>] [--skip-steam-verification] [--driver auto|metal|vulkan|opengl3] [--no-mods]")
+                }
+                if args.contains("--skip-steam-verification"), options["--steam-api"] != nil {
+                    fail("--skip-steam-verification（测试模式）不能与 --steam-api 同时使用。")
                 }
                 let driver = parseRenderingDriver(options["--driver"])
                 let winInfo = try inspectOrExtractWindowsSource(
@@ -78,6 +101,9 @@ struct STS2PoCCLI {
                 var config = LaunchConfiguration()
                 config.bridgeRuntimeCustomPath = options["--bridge"]
                 config.customSteamApiDylibPath = options["--steam-api"]
+                if args.contains("--skip-steam-verification") {
+                    config.steamAuthMode = .testSkipSteamVerification
+                }
                 config.renderingDriver = driver
                 config.enableMods = !args.contains("--no-mods")
 
@@ -93,7 +119,10 @@ struct STS2PoCCLI {
             case "launch":
                 let options = parseFlagArguments(Array(args.dropFirst()))
                 guard let winPath = options["--win"] else {
-                    fail("用法：sts2-poc launch --win <windows-dir-or-zip> [--bridge <dir>] [--steam-api <libsteam_api.dylib>] [--driver auto|metal|vulkan|opengl3] [--no-mods] [--no-hud] [--fastmp] [--verbose]")
+                    fail("用法：sts2-poc launch --win <windows-dir-or-zip> [--bridge <dir>] [--steam-api <libsteam_api.dylib>] [--skip-steam-verification] [--driver auto|metal|vulkan|opengl3] [--no-mods] [--no-hud] [--fastmp] [--verbose]")
+                }
+                if args.contains("--skip-steam-verification"), options["--steam-api"] != nil {
+                    fail("--skip-steam-verification（测试模式）不能与 --steam-api 同时使用。")
                 }
                 let driver = parseRenderingDriver(options["--driver"])
                 let winInfo = try inspectOrExtractWindowsSource(
@@ -107,6 +136,9 @@ struct STS2PoCCLI {
                 var config = LaunchConfiguration()
                 config.bridgeRuntimeCustomPath = options["--bridge"]
                 config.customSteamApiDylibPath = options["--steam-api"]
+                if args.contains("--skip-steam-verification") {
+                    config.steamAuthMode = .testSkipSteamVerification
+                }
                 config.renderingDriver = driver
                 config.enableMods = !args.contains("--no-mods")
                 config.enableInGameOverlay = !args.contains("--no-hud")
@@ -246,6 +278,10 @@ struct STS2PoCCLI {
                 print("        路径：\(path)")
             }
         }
+        let authStatus = (info.authBridgeDllPath != nil && info.dotnetRunnerPath != nil && info.hasSteamKitDeps)
+            ? "已就绪"
+            : "未完整（authBridge=\(info.authBridgeDllPath != nil), runner=\(info.dotnetRunnerPath != nil), steamKitDeps=\(info.hasSteamKitDeps)）"
+        print("  [OPT] SteamKit2 认证组件：\(authStatus)")
     }
 
     private static func printWindowsPayload(_ info: WindowsPayloadInfo) {
@@ -270,6 +306,8 @@ struct STS2PoCCLI {
         print("  保留 macOS 原生 .dylib：\(report.preservedMacNativeCount) 个")
         print("  STS2MacBridge 注入：\(report.bridgeDllInjected ? "已注入" : "未注入")")
         print("  Steamworks (libsteam_api.dylib)：\(report.steamApiLinked ? "已链接" : "未配置")")
+        print("  SteamKit2 实时验证：\(report.steamKitAuthEnabled ? "已启用" : "未启用")")
+        print("  Steam 验证跳过（测试模式）：\(report.steamVerificationSkipped ? "已启用" : "未启用")")
         print("  FMOD 模式：\(report.fmodMode)")
         print("  渲染驱动：\(configuration.renderingDriver.displayName)")
         print("  部署 Mod：\(report.deployedModIDs.isEmpty ? "无" : report.deployedModIDs.joined(separator: ", "))")
@@ -287,9 +325,10 @@ struct STS2PoCCLI {
         用法：
           sts2-poc check-bridge [custom-bridge-dir]
           sts2-poc fetch-extensions [--bridge <dir>]
+          sts2-poc fetch-auth-deps [--bridge <dir>]
           sts2-poc inspect-win <windows-dir-or-zip>
-          sts2-poc stage --win <windows-dir-or-zip> [--bridge <dir>] [--steam-api <libsteam_api.dylib>] [--driver auto|metal|vulkan|opengl3] [--no-mods]
-          sts2-poc launch --win <windows-dir-or-zip> [--bridge <dir>] [--steam-api <libsteam_api.dylib>] [--driver auto|metal|vulkan|opengl3] [--no-mods] [--no-hud] [--fastmp] [--verbose]
+          sts2-poc stage --win <windows-dir-or-zip> [--bridge <dir>] [--steam-api <libsteam_api.dylib>] [--skip-steam-verification] [--driver auto|metal|vulkan|opengl3] [--no-mods]
+          sts2-poc launch --win <windows-dir-or-zip> [--bridge <dir>] [--steam-api <libsteam_api.dylib>] [--skip-steam-verification] [--driver auto|metal|vulkan|opengl3] [--no-mods] [--no-hud] [--fastmp] [--verbose]
           sts2-poc mods
           sts2-poc saves
         """)

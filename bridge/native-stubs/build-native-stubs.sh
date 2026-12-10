@@ -41,4 +41,14 @@ compile_stub "sentry_dep_stub.c" "libSentry.dylib"
 compile_stub "fmod_stub.c" "libGodotFmod.stub.dylib"
 compile_stub "hostfxr_bridge.c" "libhostfxr_bridge.dylib" "@rpath/libhostfxr.dylib"
 
-echo "[native-stubs] Built all arm64 dylibs in ${OUTPUT_DIR}"
+echo "[native-stubs] Compiling sts2-dotnet-runner (arm64)..."
+"${CLANG_BIN}" \
+    -arch arm64 \
+    -mmacosx-version-min="${MIN_MACOS_VERSION}" \
+    -O2 \
+    -Wall -Wextra -Werror \
+    "${SCRIPT_DIR}/dotnet_host_runner.c" \
+    -o "${OUTPUT_DIR}/sts2-dotnet-runner"
+codesign --force --sign - "${OUTPUT_DIR}/sts2-dotnet-runner" >/dev/null 2>&1
+
+echo "[native-stubs] Built all arm64 dylibs and tools in ${OUTPUT_DIR}"

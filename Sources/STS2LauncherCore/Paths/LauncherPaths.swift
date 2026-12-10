@@ -10,6 +10,18 @@ public enum GameConstants {
     public static let macDataDirectoryName = "data_sts2_macos_arm64"
     public static let coreAssemblyFileName = "sts2.dll"
     public static let bridgeAssemblyFileName = "STS2MacBridge.dll"
+    public static let authBridgeAssemblyFileName = "STS2AuthBridge.dll"
+    public static let dotnetRunnerExecutableName = "sts2-dotnet-runner"
+    public static let steamAuthDepsDirectoryName = "auth-deps"
+    public static let steamKitAuthRequiredDlls = [
+        "SteamKit2.dll",
+        "protobuf-net.dll",
+        "protobuf-net.Core.dll",
+        "ZstdSharp.dll"
+    ]
+    public static let ephemeralSteamAuthSessionFileName = ".sts2-steam-auth-session.json"
+    /// Must match the literal in bridge/STS2MacBridge/Patches/TestSteamSkipBridge.cs.
+    public static let bridgeSkipSteamVerificationEnvVar = "STS2_BRIDGE_SKIP_STEAM_VERIFICATION"
     public static let bridgeManifestFileName = "bridge-runtime-manifest.json"
     public static let steamAppIDFileName = "steam_appid.txt"
     public static let modManifestFileName = "mod_manifest.json"
@@ -69,6 +81,10 @@ public struct LauncherPaths: Sendable, Equatable {
 
     public var bridgeManifestFile: URL {
         bridgeRuntimeDirectory.appendingPathComponent(GameConstants.bridgeManifestFileName)
+    }
+
+    public var authDepsDirectory: URL {
+        bridgeRuntimeDirectory.appendingPathComponent(GameConstants.steamAuthDepsDirectoryName, isDirectory: true)
     }
 
     public var payloadsDirectory: URL {

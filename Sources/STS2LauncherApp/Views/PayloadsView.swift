@@ -307,7 +307,7 @@ struct PayloadsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("2. Windows 游戏资产包 (.pck + sts2.dll)")
                             .font(.headline)
-                        Text("支持自主导入来自 Steam 或其他合法渠道的 Windows 版目录或 .zip 压缩包；建议保持就地引用以节省磁盘空间。")
+                        Text("支持导入本地 Windows 版游戏目录或 .zip 压缩包；建议保持就地引用以节省磁盘空间。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -340,7 +340,7 @@ struct PayloadsView: View {
                     }
                 }
 
-                Text("免责声明：本启动器仅为本地跨平台兼容运行桥接工具，不提供游戏文件，亦不提供任何绕过 DRM 或正版校验的功能；用户须自行确保所导入游戏包的合法授权与合规来源，并自行承担相关法律与协议责任。")
+                Text("说明：本工具仅供技术爱好者学习与跨平台运行研究使用，不提供游戏文件。")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                     .padding(.top, 2)

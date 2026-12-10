@@ -440,14 +440,20 @@ build_native_stubs() {
 }
 
 build_managed_bridge() {
-    log "[7/7] Building pure-MIT STS2MacBridge.dll (zero commercial game DLL reference)..."
+    log "[7/7] Building pure-MIT STS2MacBridge.dll & STS2AuthBridge.dll..."
     local bridge_csproj="${REPO_ROOT}/bridge/STS2MacBridge/STS2MacBridge.csproj"
+    local auth_csproj="${REPO_ROOT}/bridge/STS2AuthBridge/STS2AuthBridge.csproj"
     local obj_dir="${WORK_TMP}/bridge-obj/"
     local out_dir="${WORK_TMP}/bridge-out"
-    mkdir -p "${obj_dir}" "${out_dir}"
+    local auth_obj_dir="${WORK_TMP}/auth-obj/"
+    local auth_out_dir="${WORK_TMP}/auth-out"
+    local auth_pub_dir="${WORK_TMP}/auth-pub"
+    local auth_deps_dir="${RUNTIME_DIR}/auth-deps"
+    mkdir -p "${obj_dir}" "${out_dir}" "${auth_obj_dir}" "${auth_out_dir}" "${auth_pub_dir}"
 
     # Ensure stale in-tree bin/obj cannot interfere with out-of-tree compilation.
-    rm -rf "${REPO_ROOT}/bridge/STS2MacBridge/bin" "${REPO_ROOT}/bridge/STS2MacBridge/obj"
+    rm -rf "${REPO_ROOT}/bridge/STS2MacBridge/bin" "${REPO_ROOT}/bridge/STS2MacBridge/obj" \
+           "${REPO_ROOT}/bridge/STS2AuthBridge/bin" "${REPO_ROOT}/bridge/STS2AuthBridge/obj"
 
     dotnet build "${bridge_csproj}" \
         -c Release \
@@ -455,12 +461,37 @@ build_managed_bridge() {
         -o "${out_dir}" \
         -v minimal
 
+    dotnet build "${auth_csproj}" \
+        -c Release \
+        -p:BaseIntermediateOutputPath="${auth_obj_dir}" \
+        -o "${auth_out_dir}" \
+        -v minimal
+
     mkdir -p "${BRIDGE_DIR}"
     cp -f "${out_dir}/STS2MacBridge.dll" "${BRIDGE_DIR}/STS2MacBridge.dll"
+    cp -f "${auth_out_dir}/STS2AuthBridge.dll" "${BRIDGE_DIR}/STS2AuthBridge.dll"
     if [[ -f "${out_dir}/STS2MacBridge.pdb" ]]; then
         cp -f "${out_dir}/STS2MacBridge.pdb" "${BRIDGE_DIR}/STS2MacBridge.pdb"
     fi
-    log "STS2MacBridge.dll built at ${BRIDGE_DIR}/STS2MacBridge.dll"
+
+    # Stage SteamKit2 runtime dependencies into auth-deps/ for local Steam auth & verification
+    dotnet restore "${auth_csproj}" -r osx-arm64 -v minimal >/dev/null
+    mkdir -p "${auth_deps_dir}"
+    local nuget_root="${NUGET_PACKAGES:-${HOME}/.nuget/packages}"
+    local dep_pairs=(
+        "steamkit2/3.4.0/lib/net8.0/SteamKit2.dll"
+        "protobuf-net/3.2.56/lib/net8.0/protobuf-net.dll"
+        "protobuf-net.core/3.2.56/lib/net8.0/protobuf-net.Core.dll"
+        "zstdsharp.port/0.8.7/lib/net9.0/ZstdSharp.dll"
+    )
+    for rel in "${dep_pairs[@]}"; do
+        local src="${nuget_root}/${rel}"
+        if [[ -f "${src}" ]]; then
+            cp -f "${src}" "${auth_deps_dir}/$(basename "${src}")"
+        fi
+    done
+
+    log "STS2MacBridge.dll & STS2AuthBridge.dll built in ${BRIDGE_DIR}"
 }
 
 write_manifest() {
@@ -493,6 +524,8 @@ write_manifest() {
         "${steam_api_dylib}" \
         "${STUBS_DIR}/libhostfxr_bridge.dylib" \
         "${BRIDGE_DIR}/STS2MacBridge.dll" \
+        "${BRIDGE_DIR}/STS2AuthBridge.dll" \
+        "${STUBS_DIR}/sts2-dotnet-runner" \
         "${built_at}" <<'PYEOF'
 import json
 import sys
@@ -516,8 +549,10 @@ import sys
     steam_api_dylib,
     hostfxr_bridge,
     bridge_dll,
+    auth_bridge_dll,
+    dotnet_runner,
     built_at,
-) = sys.argv[1:20]
+) = sys.argv[1:22]
 
 fmod_dylibs = [p for p in (fmod_dylib_1, fmod_dylib_2) if p]
 
@@ -538,6 +573,8 @@ manifest = {
     "steamApiDylibPath": steam_api_dylib or None,
     "hostfxrBridgeDylibPath": hostfxr_bridge,
     "bridgeDllPath": bridge_dll,
+    "authBridgeDllPath": auth_bridge_dll,
+    "dotnetRunnerPath": dotnet_runner,
     "builtAt": built_at,
 }
 
@@ -583,10 +620,12 @@ verify_runtime() {
     verify_arm64_binary "${STUBS_DIR}/libhostfxr_bridge.dylib" "hostfxr_initialize_for_runtime_config"
     verify_arm64_binary "${STUBS_DIR}/libhostfxr_bridge.dylib" "hostfxr_initialize_for_dotnet_command_line"
     verify_arm64_binary "${STUBS_DIR}/libhostfxr_bridge.dylib" "hostfxr_close"
+    verify_arm64_binary "${STUBS_DIR}/sts2-dotnet-runner"
 
     [[ -f "${DOTNET_RUNTIME_DIR}/GodotSharp.dll" ]] || fail "Missing GodotSharp.dll in ${DOTNET_RUNTIME_DIR}"
     [[ -f "${DOTNET_RUNTIME_DIR}/System.IO.Hashing.dll" ]] || fail "Missing System.IO.Hashing.dll in ${DOTNET_RUNTIME_DIR}"
     [[ -f "${BRIDGE_DIR}/STS2MacBridge.dll" ]] || fail "Missing STS2MacBridge.dll in ${BRIDGE_DIR}"
+    [[ -f "${BRIDGE_DIR}/STS2AuthBridge.dll" ]] || fail "Missing STS2AuthBridge.dll in ${BRIDGE_DIR}"
     [[ -f "${MANIFEST_PATH}" ]] || fail "Missing manifest at ${MANIFEST_PATH}"
 
     log "All bridge runtime components verified (arm64 + required symbols + manifest)."

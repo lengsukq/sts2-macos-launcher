@@ -2,11 +2,9 @@
 
 基于**纯自建 macOS 桥接运行时（Bridge Runtime）**的《杀戮尖塔2》（Slay the Spire 2）Apple Silicon (`arm64`) 原生启动器，参照开源社区跨端启动器（`Ekyso/StS2-Launcher` / `Sts2MobileLauncher`）的分层兼容思路，使用 **Swift 6 + SwiftUI + .NET 9 Harmony Startup Hook + C Native Bridges** 构建。
 
-> **免责声明与合规说明（Disclaimer & Legal Notice）**：
-> - **非官方开源工具**：本项目为独立开源社区兼容工具，与 **Mega Crit Games** 没有任何隶属、授权或合作关系。*Slay the Spire 2*（《杀戮尖塔2》）为 Mega Crit Games 的商标。
-> - **不提供游戏文件、不绕过任何 DRM**：本启动器**不包含任何《杀戮尖塔2》商业游戏资源、游戏程序集（`sts2.dll`）、用户存档或第三方商业动态库**，亦**不提供任何绕过 Steam 授权校验或 DRM 保护的功能**。
-> - **自主导入与用户责任**：本启动器允许用户**自主导入本机已有的 Windows 版游戏目录或 `.zip` 压缩包**（不绑定特定商店下载器）。用户必须自行确保其所导入游戏文件来自合法授权渠道（例如 Steam 或其他合法发行平台）并遵守对应平台及游戏最终用户许可协议（EULA）；因游戏文件来源引发的一切法律与合规责任均由用户自行承担，与本项目及作者无关。
-> - **第三方商业库分发边界**：公开发行版（`scripts/bundle-mit-release.sh`）**仅内置 100% MIT 开源核心组件**；Spine 4.2 与 FMOD 2.03.06 扩展绝不提交进 Git 亦不内置在公开安装包中，而是由用户端应用首次运行时直接从官方上游源下载至用户本机目录（详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)）。
+> **使用说明**：
+> - 本项目为非官方开源跨平台兼容启动器，**仅供技术爱好者学习与研究使用**（与 Mega Crit Games 无隶属或合作关系）。
+> - 本仓库不包含《杀戮尖塔2》游戏资源、程序集（`sts2.dll`）或用户存档，游戏文件需由使用者在本地自行准备导入；Spine 4.2 与 FMOD 2.03.06 扩展由应用在首次运行时直接从官方上游源拉取至本地用户目录（组件许可证详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)）。
 
 ## 普通用户开箱使用（免 Homebrew / Xcode / .NET）
 
@@ -14,7 +12,7 @@
 
 1. **安装启动器**：下载公开版 DMG，将 `STS2MacLauncher.app` 拖入「应用程序」，若遇未公证拦截则在终端执行一次 `xattr -dr com.apple.quarantine /Applications/STS2MacLauncher.app`。
 2. **一键下载上游扩展**：打开启动器，在首页点击 **「一键下载扩展」**，应用使用 macOS 原生 `URLSession` 直接从官方上游源下载 Spine 4.2 与 FMOD 2.03.06 至 `~/Library/Application Support/STS2MacLauncher/bridge-runtime/gdextensions/`（自动过滤非 macOS 冗余文件并完成 `arm64` 校验与本地签名）。
-3. **自主导入 Windows 游戏包并启动**：将你本机合法持有的 Windows 版《杀戮尖塔2》文件夹或 `.zip` 压缩包（含 `SlayTheSpire2.pck` 与 `data_sts2_windows_x86_64/`）直接拖入窗口，点击 **「启动游戏」** 即可原生运行。
+3. **导入 Windows 游戏包并启动**：将本地已有的 Windows 版《杀戮尖塔2》文件夹或 `.zip` 压缩包（含 `SlayTheSpire2.pck` 与 `data_sts2_windows_x86_64/`）直接拖入窗口，点击 **「启动游戏」** 即可原生运行。
 
 ## 6 大桥接组件与分层来源
 
@@ -87,6 +85,12 @@ swift run sts2-poc stage --win "/path/to/imported-windows-payload"
 # 5) 启动游戏并实时输出日志与诊断（可选 --steam-api <libsteam_api.dylib>、--driver auto|metal|vulkan|opengl3、--no-mods、--no-hud、--fastmp、--verbose）
 swift run sts2-poc launch --win "/path/to/imported-windows-payload"
 ```
+
+### 测试模式：跳过 Steam 验证（仅供本地测试）
+
+在设置页「Steam 认证方式」选择 **测试模式：跳过 Steam 验证**（或 CLI 使用 `--skip-steam-verification`，不能与 `--steam-api` 同时使用）后，启动器不要求 Steam 登录、本机 `libsteam_api.dylib` 或 SteamKit2 组件，合成时也不会部署这些组件；游戏内 Bridge 让平台初始化直接返回成功并使用测试昵称进入主菜单，便于无 Steam 环境下验证桥接运行时与 Mod 加载。
+
+此模式**不连接 Steam、不验证账号拥有权**，Steam 联机大厅、成就、创意工坊与云存档等功能不可用，仅用于本地测试已导入游戏副本的兼容性，请勿当作正式游玩或分发模式。默认认证模式仍为「自动」，其他模式行为不受影响。
 
 ### 4. 打包发行产物
 ```bash

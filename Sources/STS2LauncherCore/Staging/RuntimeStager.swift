@@ -185,10 +185,18 @@ public struct RuntimeStager: Sendable {
             stagedMacOSDir: stagedMacOS
         )
 
+        // Resolve Steam backend plan before assembling .NET data directory and native dylibs
+        let steamPlan = resolveSteamBackendPlan(
+            configuration: configuration,
+            bridgeRuntime: bridgeRuntime
+        )
+        warnings.append(contentsOf: steamPlan.warnings)
+
         // 3. Assemble Contents/Resources/data_sts2_macos_arm64/
         let assemblyResult = try assembleDotNetDataDirectory(
             windowsPayload: windowsPayload,
             bridgeRuntime: bridgeRuntime,
+            deploySteamKitDeps: steamPlan.useSteamKitAuth,
             into: stagedDataDir
         )
         warnings.append(contentsOf: assemblyResult.warnings)
@@ -196,7 +204,7 @@ public struct RuntimeStager: Sendable {
         // 4. Deploy GDExtensions (Spine, FMOD) & Native Stubs (Sentry, Steam) into Contents/Frameworks/ and res:// paths
         let nativeDeployResult = try deployGDExtensionsAndStubs(
             bridgeRuntime: bridgeRuntime,
-            configuration: configuration,
+            resolvedSteamApiDylibPath: steamPlan.nativeSteamApiDylibPath,
             stagedFrameworksDir: stagedFrameworks,
             stagedResourcesDir: stagedResources,
             stagedDataDir: stagedDataDir
@@ -242,6 +250,8 @@ public struct RuntimeStager: Sendable {
             wroteSteamAppID: wroteSteamAppID,
             didAdHocSign: !skipCodeSign,
             steamApiLinked: nativeDeployResult.steamApiLinked,
+            steamKitAuthEnabled: steamPlan.useSteamKitAuth,
+            steamVerificationSkipped: steamPlan.skipSteamVerification,
             bridgeDllInjected: assemblyResult.bridgeDllInjected,
             fmodMode: bridgeRuntime.fmodMode,
             warnings: warnings
@@ -362,9 +372,110 @@ public struct RuntimeStager: Sendable {
         let warnings: [String]
     }
 
+    private struct SteamBackendPlan {
+        let nativeSteamApiDylibPath: String?
+        let useSteamKitAuth: Bool
+        let skipSteamVerification: Bool
+        let warnings: [String]
+
+        init(
+            nativeSteamApiDylibPath: String?,
+            useSteamKitAuth: Bool,
+            skipSteamVerification: Bool = false,
+            warnings: [String]
+        ) {
+            self.nativeSteamApiDylibPath = nativeSteamApiDylibPath
+            self.useSteamKitAuth = useSteamKitAuth
+            self.skipSteamVerification = skipSteamVerification
+            self.warnings = warnings
+        }
+    }
+
+    private func resolveSteamBackendPlan(
+        configuration: LaunchConfiguration,
+        bridgeRuntime: BridgeRuntimeInfo
+    ) -> SteamBackendPlan {
+        // Test-only mode: deploy neither libsteam_api.dylib nor SteamKit2 deps,
+        // and ignore any configured dylib path / Steam account. The bridge
+        // short-circuits platform initialization via STS2_BRIDGE_SKIP_STEAM_VERIFICATION=1.
+        if configuration.steamAuthMode.skipsSteamVerification {
+            return SteamBackendPlan(
+                nativeSteamApiDylibPath: nil,
+                useSteamKitAuth: false,
+                skipSteamVerification: true,
+                warnings: ["测试模式：已跳过 Steam 用户验证（未部署 libsteam_api.dylib 与 SteamKit2 组件）；Steam 联机、成就、创意工坊等功能不可用。此模式仅供本地测试已导入游戏副本的桥接与 Mod 加载，请勿当作正式游玩模式。"]
+            )
+        }
+
+        var warnings: [String] = []
+        var resolvedNativePath: String?
+
+        if configuration.steamAuthMode != .steamKit2 {
+            let candidateSteamPaths = [configuration.customSteamApiDylibPath, bridgeRuntime.steamApiDylibPath]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+
+            for candidate in candidateSteamPaths {
+                let inspection = BridgeRuntimeInspector.inspectSteamApiDylib(atPath: candidate)
+                if !inspection.exists {
+                    warnings.append("配置的 Steamworks 动态库不存在：\(candidate)")
+                    continue
+                }
+                if !inspection.hasArm64 {
+                    let archText = inspection.architectures.isEmpty ? "非 Mach-O 动态库" : inspection.architectures.joined(separator: ", ")
+                    warnings.append("已跳过不含 arm64 架构的 Steamworks 动态库 \(URL(fileURLWithPath: candidate).lastPathComponent)（检测到：\(archText)）。")
+                    continue
+                }
+                resolvedNativePath = inspection.path
+                break
+            }
+        }
+
+        if let resolvedNativePath {
+            return SteamBackendPlan(
+                nativeSteamApiDylibPath: resolvedNativePath,
+                useSteamKitAuth: false,
+                warnings: warnings
+            )
+        }
+
+        if configuration.steamAuthMode != .nativeSteamApi {
+            if let account = configuration.steamAccount, account.ownsApp, bridgeRuntime.hasSteamKitDeps {
+                return SteamBackendPlan(
+                    nativeSteamApiDylibPath: nil,
+                    useSteamKitAuth: true,
+                    warnings: warnings
+                )
+            }
+
+            if configuration.steamAuthMode == .steamKit2 {
+                if !bridgeRuntime.hasSteamKitDeps {
+                    warnings.append("已选择 SteamKit2 账号验证模式，但 bridge-runtime/auth-deps/ 尚未下载 SteamKit2 组件。")
+                } else if configuration.steamAccount == nil {
+                    warnings.append("已选择 SteamKit2 账号验证模式，但尚未登录 Steam 账号。")
+                } else if configuration.steamAccount?.ownsApp == false {
+                    warnings.append("当前 Steam 账号未持有 AppID \(GameConstants.steamAppID) 拥有权，无法启用 SteamKit2 启动。")
+                }
+                return SteamBackendPlan(
+                    nativeSteamApiDylibPath: nil,
+                    useSteamKitAuth: false,
+                    warnings: warnings
+                )
+            }
+        }
+
+        warnings.append("未配置 macOS libsteam_api.dylib 且未启用已验证的 SteamKit2 账号；若导入的是 Steam 版本，请在设置中配置包含 arm64 的官方 libsteam_api.dylib，或登录 Steam 账号验证拥有权。")
+        return SteamBackendPlan(
+            nativeSteamApiDylibPath: nil,
+            useSteamKitAuth: false,
+            warnings: warnings
+        )
+    }
+
     private func assembleDotNetDataDirectory(
         windowsPayload: WindowsPayloadInfo,
         bridgeRuntime: BridgeRuntimeInfo,
+        deploySteamKitDeps: Bool,
         into stagedDataDir: URL
     ) throws -> DotNetAssemblyResult {
         let fm = FileManager.default
@@ -450,6 +561,21 @@ public struct RuntimeStager: Sendable {
             into: stagedDataDir
         )
 
+        // 3c. Deploy SteamKit2 managed dependencies when SteamKit2 live auth mode is active
+        var deployedSteamKitDlls: [String] = []
+        if deploySteamKitDeps {
+            for depPath in bridgeRuntime.authDepsDllPaths {
+                let srcURL = URL(fileURLWithPath: depPath)
+                guard fm.fileExists(atPath: srcURL.path) else { continue }
+                let fileName = srcURL.lastPathComponent
+                let dstURL = stagedDataDir.appendingPathComponent(fileName)
+                if !fm.fileExists(atPath: dstURL.path) {
+                    try replaceFile(at: dstURL, with: srcURL)
+                }
+                deployedSteamKitDlls.append(fileName)
+            }
+        }
+
         // 4. Write osx-arm64 sts2.runtimeconfig.json
         try writeOsxRuntimeConfig(
             dotnetVersion: templateDotNetVersion,
@@ -463,7 +589,8 @@ public struct RuntimeStager: Sendable {
             stagedDataDir: stagedDataDir,
             dotnetVersion: templateDotNetVersion,
             templateRuntimePack: templateRuntimePack,
-            bridgeDllInjected: bridgeDllInjected
+            bridgeDllInjected: bridgeDllInjected,
+            deployedSteamKitDlls: deployedSteamKitDlls
         )
 
         return DotNetAssemblyResult(
@@ -572,7 +699,8 @@ public struct RuntimeStager: Sendable {
         stagedDataDir: URL,
         dotnetVersion: String,
         templateRuntimePack: TemplateRuntimePackInfo?,
-        bridgeDllInjected: Bool
+        bridgeDllInjected: Bool,
+        deployedSteamKitDlls: [String]
     ) throws {
         let fm = FileManager.default
         let stagedFiles = Set(((try? fm.contentsOfDirectory(atPath: stagedDataDir.path)) ?? []))
@@ -682,6 +810,22 @@ public struct RuntimeStager: Sendable {
             ]
         }
 
+        if !deployedSteamKitDlls.isEmpty {
+            var steamKitRuntime: [String: Any] = [:]
+            for dllName in deployedSteamKitDlls {
+                declaredManagedFilesLower.insert(dllName.lowercased())
+                steamKitRuntime[dllName] = [:] as [String: Any]
+            }
+            newTargetsForOsx["STS2SteamKitDeps/3.4.0"] = [
+                "runtime": steamKitRuntime
+            ]
+            newLibraries["STS2SteamKitDeps/3.4.0"] = [
+                "type": "reference",
+                "serviceable": false,
+                "sha512": ""
+            ]
+        }
+
         // Build osx-arm64 runtimepack entry from template or actual files in stagedDataDir
         let osxRuntimePackPayload: [String: Any]
         if let templateRuntimePack {
@@ -775,7 +919,7 @@ public struct RuntimeStager: Sendable {
 
     private func deployGDExtensionsAndStubs(
         bridgeRuntime: BridgeRuntimeInfo,
-        configuration: LaunchConfiguration,
+        resolvedSteamApiDylibPath: String?,
         stagedFrameworksDir: URL,
         stagedResourcesDir: URL,
         stagedDataDir: URL
@@ -873,11 +1017,7 @@ public struct RuntimeStager: Sendable {
 
         // 4. Optional legitimate macOS Steamworks runtime library (user-provided libsteam_api.dylib)
         var steamApiLinked = false
-        let resolvedSteamApiPath = [configuration.customSteamApiDylibPath, bridgeRuntime.steamApiDylibPath]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty && fm.fileExists(atPath: $0) }
-
-        if let steamApiPath = resolvedSteamApiPath {
+        if let steamApiPath = resolvedSteamApiDylibPath {
             let sourceURL = URL(fileURLWithPath: steamApiPath)
             let steamNames = ["libsteam_api.dylib", "libsteam_api64.dylib"]
             for steamName in steamNames {
@@ -892,8 +1032,6 @@ public struct RuntimeStager: Sendable {
                 )
             }
             steamApiLinked = true
-        } else {
-            warnings.append("未配置 macOS libsteam_api.dylib；若导入的是 Steam 版本并需连接本地 Steam 客户端，请在设置中指定 libsteam_api.dylib 路径。")
         }
 
         return NativeDeployResult(steamApiLinked: steamApiLinked, warnings: warnings)

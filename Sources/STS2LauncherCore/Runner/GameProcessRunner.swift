@@ -131,7 +131,8 @@ public final class GameProcessRunner: @unchecked Sendable {
         baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
         stagedReport: StagingReport,
         configuration: LaunchConfiguration,
-        paths: LauncherPaths
+        paths: LauncherPaths,
+        steamAuthSessionFilePath: String? = nil
     ) -> [String: String] {
         var environment = baseEnvironment
         let fm = FileManager.default
@@ -154,6 +155,21 @@ public final class GameProcessRunner: @unchecked Sendable {
             environment["STS2_BRIDGE_STEAM_DYLIB"] = frameworksSteamDylib.path
         } else if fm.fileExists(atPath: dataSteamDylib.path) {
             environment["STS2_BRIDGE_STEAM_DYLIB"] = dataSteamDylib.path
+        }
+
+        if let steamAuthSessionFilePath, !steamAuthSessionFilePath.isEmpty {
+            environment["STS2_BRIDGE_STEAM_AUTH_FILE"] = steamAuthSessionFilePath
+        } else {
+            environment.removeValue(forKey: "STS2_BRIDGE_STEAM_AUTH_FILE")
+        }
+
+        // Test-only skip mode: the bridge registers its short-circuit patch only
+        // when this is exactly "1". Remove it otherwise so a value inherited
+        // from the parent process environment can never leak into real modes.
+        if stagedReport.steamVerificationSkipped {
+            environment[GameConstants.bridgeSkipSteamVerificationEnvVar] = "1"
+        } else {
+            environment.removeValue(forKey: GameConstants.bridgeSkipSteamVerificationEnvVar)
         }
 
         if configuration.enableMods {
@@ -216,6 +232,35 @@ public final class GameProcessRunner: @unchecked Sendable {
         let logFileURL = makeSessionLogFileURL(in: paths.logsDirectory, startedAt: startedAt)
         let logWriter = try SessionLogWriter(fileURL: logFileURL)
 
+        let ephemeralSteamAuthURL: URL?
+        if stagedReport.steamKitAuthEnabled {
+            guard let account = configuration.steamAccount,
+                  account.ownsApp,
+                  let secrets = SteamKeychainStore().load(accountName: account.accountName) else {
+                logWriter.close()
+                throw LauncherError(
+                    title: "缺少 Steam 钥匙串凭据",
+                    detail: "当前已启用 SteamKit2 验证模式，但未在 macOS 钥匙串中找到有效的 Steam RefreshToken。",
+                    recoverySuggestionText: "请在启动器中重新登录 Steam 账号后再启动游戏。"
+                )
+            }
+
+            let sessionURL = paths.stagedDirectory.appendingPathComponent(GameConstants.ephemeralSteamAuthSessionFileName)
+            let sessionPayload: [String: String] = [
+                "accountName": secrets.accountName,
+                "refreshToken": secrets.refreshToken
+            ]
+            let sessionData = try JSONSerialization.data(withJSONObject: sessionPayload)
+            FileManager.default.createFile(
+                atPath: sessionURL.path,
+                contents: sessionData,
+                attributes: [.posixPermissions: 0o600]
+            )
+            ephemeralSteamAuthURL = sessionURL
+        } else {
+            ephemeralSteamAuthURL = nil
+        }
+
         let emitBatch: @Sendable ([LogEntry]) -> Void = { entries in
             guard !entries.isEmpty else { return }
             logWriter.appendBatch(entries)
@@ -234,7 +279,8 @@ public final class GameProcessRunner: @unchecked Sendable {
         let environment = Self.buildLaunchEnvironment(
             stagedReport: stagedReport,
             configuration: configuration,
-            paths: paths
+            paths: paths,
+            steamAuthSessionFilePath: ephemeralSteamAuthURL?.path
         )
         process.environment = environment
 
@@ -285,10 +331,20 @@ public final class GameProcessRunner: @unchecked Sendable {
         if let hookPath = environment["DOTNET_STARTUP_HOOKS"] {
             startupEntries.append(LogEntry(source: .launcher, level: .info, message: "已注入 DOTNET_STARTUP_HOOKS=\(hookPath)"))
         }
+        let steamStateDesc: String
+        if stagedReport.steamVerificationSkipped {
+            steamStateDesc = "test-skip"
+        } else if stagedReport.steamApiLinked {
+            steamStateDesc = "linked"
+        } else if stagedReport.steamKitAuthEnabled {
+            steamStateDesc = "steamkit2"
+        } else {
+            steamStateDesc = "unconfigured"
+        }
         startupEntries.append(LogEntry(
             source: .launcher,
             level: .info,
-            message: "桥接环境：STEAM_API=\(stagedReport.steamApiLinked ? "linked" : "unconfigured") HUD=\(environment["STS2_BRIDGE_HUD"] ?? "1") FMOD=\(stagedReport.fmodMode)"
+            message: "桥接环境：STEAM_API=\(steamStateDesc) HUD=\(environment["STS2_BRIDGE_HUD"] ?? "1") FMOD=\(stagedReport.fmodMode)"
         ))
         if let modsDir = environment["STS2_BRIDGE_MODS_DIR"] {
             startupEntries.append(LogEntry(source: .launcher, level: .info, message: "桥接 Mod 目录：\(modsDir)"))
@@ -316,6 +372,10 @@ public final class GameProcessRunner: @unchecked Sendable {
                     emitBatch(tailErrLines.map { line in
                         LogEntry(timestamp: now, source: .stderr, level: CrashDiagnostics.inferLogLevel(from: line, source: .stderr), message: line)
                     })
+                }
+
+                if let ephemeralSteamAuthURL {
+                    try? FileManager.default.removeItem(at: ephemeralSteamAuthURL)
                 }
 
                 let finishedAt = Date()

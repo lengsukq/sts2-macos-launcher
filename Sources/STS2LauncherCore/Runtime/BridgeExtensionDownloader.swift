@@ -26,6 +26,58 @@ public enum UpstreamExtensionSources {
     public static let fmodArchiveURL = URL(
         string: "https://github.com/utopia-rise/fmod-gdextension/releases/download/6.1.0-4.5.0/addons.zip"
     )!
+
+    public struct NuGetPackageSpec: Sendable, Equatable {
+        public let packageID: String
+        public let version: String
+        public let assemblyPathInsideNupkg: String
+        public let outputFileName: String
+
+        public var downloadURL: URL {
+            let lowerID = packageID.lowercased()
+            let lowerVer = version.lowercased()
+            return URL(string: "https://api.nuget.org/v3-flatcontainer/\(lowerID)/\(lowerVer)/\(lowerID).\(lowerVer).nupkg")!
+        }
+
+        public init(
+            packageID: String,
+            version: String,
+            assemblyPathInsideNupkg: String,
+            outputFileName: String
+        ) {
+            self.packageID = packageID
+            self.version = version
+            self.assemblyPathInsideNupkg = assemblyPathInsideNupkg
+            self.outputFileName = outputFileName
+        }
+    }
+
+    public static let steamKitNuGetPackages: [NuGetPackageSpec] = [
+        NuGetPackageSpec(
+            packageID: "SteamKit2",
+            version: "3.4.0",
+            assemblyPathInsideNupkg: "lib/net8.0/SteamKit2.dll",
+            outputFileName: "SteamKit2.dll"
+        ),
+        NuGetPackageSpec(
+            packageID: "protobuf-net",
+            version: "3.2.56",
+            assemblyPathInsideNupkg: "lib/net8.0/protobuf-net.dll",
+            outputFileName: "protobuf-net.dll"
+        ),
+        NuGetPackageSpec(
+            packageID: "protobuf-net.Core",
+            version: "3.2.56",
+            assemblyPathInsideNupkg: "lib/net8.0/protobuf-net.Core.dll",
+            outputFileName: "protobuf-net.Core.dll"
+        ),
+        NuGetPackageSpec(
+            packageID: "ZstdSharp.Port",
+            version: "0.8.7",
+            assemblyPathInsideNupkg: "lib/net9.0/ZstdSharp.dll",
+            outputFileName: "ZstdSharp.dll"
+        )
+    ]
 }
 
 /// Downloads and installs upstream third-party macOS GDExtensions (Spine 4.2 & FMOD 2.03.06)
@@ -117,6 +169,74 @@ public struct BridgeExtensionDownloader: Sendable {
             fmodFrameworkPath: installedFmodFw,
             fmodDylibPaths: installedFmodDylibs
         )
+    }
+
+    /// Downloads SteamKit2 and its runtime managed dependencies from NuGet into `bridge-runtime/auth-deps/`
+    /// so end users without Homebrew / .NET SDK can run real Steam authentication & AppID 2868840 checks.
+    public func downloadAndInstallAuthDependencies(
+        into paths: LauncherPaths,
+        customRootPath: String? = nil,
+        packages: [UpstreamExtensionSources.NuGetPackageSpec] = UpstreamExtensionSources.steamKitNuGetPackages,
+        packageURLsOverride: [String: URL] = [:],
+        onProgress: @escaping @Sendable (ExtensionDownloadProgress) -> Void = { _ in }
+    ) async throws -> [String] {
+        try paths.ensureDirectoriesExist()
+        let fm = FileManager.default
+        let targetRoot = resolveDestinationRoot(paths: paths, customRootPath: customRootPath)
+        let authDepsRoot = targetRoot.appendingPathComponent(GameConstants.steamAuthDepsDirectoryName, isDirectory: true)
+        let workDir = fm.temporaryDirectory.appendingPathComponent("sts2-authdeps-dl-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: authDepsRoot, withIntermediateDirectories: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        var installedPaths: [String] = []
+        let total = max(1, packages.count)
+
+        for (index, spec) in packages.enumerated() {
+            let baseFrac = Double(index) / Double(total)
+            let span = 1.0 / Double(total)
+            let remoteURL = packageURLsOverride[spec.packageID] ?? spec.downloadURL
+
+            onProgress(ExtensionDownloadProgress(
+                stage: spec.packageID,
+                fractionCompleted: baseFrac,
+                detail: "正在从 NuGet 拉取 \(spec.packageID) \(spec.version)…"
+            ))
+
+            let nupkgURL = workDir.appendingPathComponent("\(spec.packageID)-\(spec.version).zip")
+            try await downloadFile(from: remoteURL, to: nupkgURL) { frac in
+                onProgress(ExtensionDownloadProgress(
+                    stage: spec.packageID,
+                    fractionCompleted: baseFrac + frac * span * 0.8,
+                    detail: "正在下载 \(spec.packageID) (\(Int(frac * 100))%)…"
+                ))
+            }
+
+            let extractDir = workDir.appendingPathComponent("extract-\(index)", isDirectory: true)
+            try SystemCommandRunner.extractZip(at: nupkgURL, to: extractDir)
+
+            let candidateDll = extractDir.appendingPathComponent(spec.assemblyPathInsideNupkg)
+            guard fm.fileExists(atPath: candidateDll.path) else {
+                throw LauncherError(
+                    title: "未在 NuGet 包中找到程序集",
+                    detail: "\(spec.packageID) \(spec.version) 中缺少 \(spec.assemblyPathInsideNupkg)。",
+                    recoverySuggestionText: "请检查网络或 NuGet 包版本配置后重试。"
+                )
+            }
+
+            let destDll = authDepsRoot.appendingPathComponent(spec.outputFileName)
+            try SystemCommandRunner.cloneOrCopyItem(from: candidateDll, to: destDll)
+            clearQuarantineAndSign(destDll, deep: false)
+            installedPaths.append(destDll.path)
+        }
+
+        onProgress(ExtensionDownloadProgress(
+            stage: "完成",
+            fractionCompleted: 1.0,
+            detail: "SteamKit2 认证组件已安装就绪。"
+        ))
+
+        return installedPaths
     }
 
     private func resolveDestinationRoot(paths: LauncherPaths, customRootPath: String?) -> URL {

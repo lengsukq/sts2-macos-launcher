@@ -46,6 +46,8 @@ namespace STS2MacBridge.Patches
             PatchPrefsUploadData(harmony, sts2Assembly);
             PatchOsDebugInfo(harmony, sts2Assembly);
             PatchExtraModsDirectory(harmony, sts2Assembly);
+            TestSteamSkipBridge.RegisterIfConfigured(harmony, sts2Assembly);
+            SteamKitPlatformBridge.RegisterIfConfigured(harmony, sts2Assembly);
             OverlayBootstrap.RegisterLifecycleHook(harmony, sts2Assembly);
 
             Console.WriteLine("[STS2MacBridge] Harmony patch installation complete.");

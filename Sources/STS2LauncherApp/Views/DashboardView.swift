@@ -31,6 +31,9 @@ struct DashboardView: View {
             .padding(24)
         }
         .navigationTitle("概览与启动")
+        .sheet(isPresented: $state.isShowingSteamLoginSheet) {
+            SteamLoginSheet(state: state)
+        }
     }
 
     private var extensionOnboardingCard: some View {
@@ -92,7 +95,7 @@ struct DashboardView: View {
                              ? "桥接运行时已就绪 — 拖入 Windows 游戏包即可开玩"
                              : "自主导入本地 Windows 游戏包（支持目录或 .zip）")
                             .font(.headline)
-                        Text("将你本机合法持有的 Windows 版《杀戮尖塔2》文件夹或 .zip 压缩包（支持来自 Steam 或其他合法渠道）直接拖到此卡片，或点击右侧按钮选择导入。")
+                        Text("将本地已有的 Windows 版《杀戮尖塔2》文件夹或 .zip 压缩包直接拖到此卡片，或点击右侧按钮选择导入。")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
@@ -103,7 +106,7 @@ struct DashboardView: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(state.isImporting)
                 }
-                Text("免责声明：本启动器仅为跨平台兼容运行工具，不提供任何游戏文件，亦不内置任何绕过 DRM 或正版校验功能；请自行确保导入游戏文件的合法授权与合规来源，相关责任由用户自行承担。")
+                Text("说明：本工具仅供技术爱好者学习与跨平台运行研究使用，游戏文件需由使用者在本地自行准备导入。")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
@@ -183,6 +186,13 @@ struct DashboardView: View {
                                 }
                             ))
                             .toggleStyle(.checkbox)
+
+                            Toggle("测试跳过 Steam 验证", isOn: Binding(
+                                get: { state.configuration.steamAuthMode.skipsSteamVerification },
+                                set: { state.setTestSkipSteamVerificationEnabled($0) }
+                            ))
+                            .toggleStyle(.checkbox)
+                            .help("测试模式仅供本地测试：不连接 Steam、不验证账号、无 Steam 联机/成就；关闭后恢复原认证方式。")
                         }
                         Text("渲染驱动：\(state.configuration.renderingDriver.displayName) · 仅提供本地兼容运行环境，游戏文件需用户自主导入")
                             .font(.caption)
@@ -308,7 +318,37 @@ struct DashboardView: View {
             ) {
                 state.selectedSection = .saves
             }
+
+            statusCard(
+                title: "Steam 正版认证",
+                isReady: state.isSteamReady,
+                summary: steamAuthCardSummary,
+                actionTitle: state.configuration.steamAuthMode.skipsSteamVerification ? "关闭测试模式" : (state.isSteamReady ? "账号与配置" : "登录 Steam")
+            ) {
+                if state.configuration.steamAuthMode.skipsSteamVerification {
+                    state.setTestSkipSteamVerificationEnabled(false)
+                } else {
+                    state.openSteamLoginSheet()
+                }
+            }
         }
+    }
+
+    private var steamAuthCardSummary: String {
+        if state.configuration.steamAuthMode.skipsSteamVerification {
+            return "测试模式：已跳过 Steam 验证\n不连接 Steam · 仅供本地测试"
+        }
+        if state.hasNativeSteamApiReady, state.configuration.steamAuthMode != .steamKit2 {
+            return "已配置官方 macOS libsteam_api.dylib\n启动时连接本地 Steam 客户端"
+        }
+        if let account = state.configuration.steamAccount {
+            if account.ownsApp {
+                let depsHint = state.bridgeRuntime?.hasSteamKitDeps == true ? "SteamKit2 已就绪" : "待下载 SteamKit2 组件"
+                return "已登录：\(account.displayName)\nAppID \(GameConstants.steamAppID) 已授权 · \(depsHint)"
+            }
+            return "已登录 \(account.accountName)，但未持有 AppID \(GameConstants.steamAppID) 授权"
+        }
+        return "尚未登录 Steam 或配置 libsteam_api.dylib\n点击右侧扫码/密码验证正版\n（仅本地测试可勾选上方“测试跳过 Steam 验证”）"
     }
 
     private var bridgeRuntimeSummary: String {
@@ -376,12 +416,20 @@ struct DashboardView: View {
                     )
                     .foregroundStyle(report.bridgeDllInjected ? .green : .orange)
                 }
-                LabeledContent("Steamworks 动态库") {
-                    Label(
-                        report.steamApiLinked ? "已链接 libsteam_api.dylib" : "未配置（需提供官方 macOS libsteam_api.dylib）",
-                        systemImage: report.steamApiLinked ? "checkmark.circle.fill" : "info.circle"
-                    )
-                    .foregroundStyle(.secondary)
+                LabeledContent("Steam 运行接入") {
+                    if report.steamVerificationSkipped {
+                        Label("测试模式：已跳过 Steam 验证（未连接 Steam）", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    } else if report.steamApiLinked {
+                        Label("已链接官方 libsteam_api.dylib", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    } else if report.steamKitAuthEnabled {
+                        Label("SteamKit2 实时认证（\(state.configuration.steamAccount?.displayName ?? "已登录")）", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    } else {
+                        Label("未配置（需提供 libsteam_api.dylib 或登录 SteamKit2 账号）", systemImage: "info.circle")
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 LabeledContent("FMOD 音频模式") {
                     Label(

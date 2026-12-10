@@ -60,7 +60,7 @@ flowchart TD
 5. **去隔离与全包重签**：按需写入 `steam_appid.txt`（`2868840`）、同步启用 Mod（仅在 `Contents/Resources/sts2_launcher_staging.json` 记录顺序，避免非 manifest JSON 污染游戏 `mods/` 扫描）、写出 `sts2_launcher_staging.json` 清单，清除 `com.apple.quarantine`，逐一签名内嵌动态库/Framework 后对整个 `.app` 执行 `codesign --force --deep --sign -` 以避免 Apple Silicon AMFI `SIGKILL`。
 
 ### 3.2 `STS2MacBridge` 早期托管注入 (`libhostfxr_bridge` + `DOTNET_STARTUP_HOOKS`)
-`STS2MacBridge` 为纯 MIT `.NET 9` 类库（零商业游戏 DLL 编译依赖），由 `GameProcessRunner` 通过 `DOTNET_STARTUP_HOOKS`、`STS2_BRIDGE_HUD`、`STS2_BRIDGE_STEAM_DYLIB`、`STS2_BRIDGE_MODS_DIR` 注入：
+`STS2MacBridge` 为纯 MIT `.NET 9` 类库（零商业游戏 DLL 编译依赖），由 `GameProcessRunner` 通过 `DOTNET_STARTUP_HOOKS`、`STS2_BRIDGE_HUD`、`STS2_BRIDGE_STEAM_DYLIB`、`STS2_BRIDGE_STEAM_AUTH_FILE`、`STS2_BRIDGE_SKIP_STEAM_VERIFICATION`、`STS2_BRIDGE_MODS_DIR` 注入：
 1. **`libhostfxr_bridge.dylib` 垫片触发**：Godot 调用 `hostfxr_get_runtime_delegate` 获取 CoreCLR 委托时，`hostfxr_bridge` 转发调用至 `libhostfxr_real.dylib` 并读取 `DOTNET_STARTUP_HOOKS`，一次性执行 `StartupHook, STS2MacBridge::InitializeUnmanaged`（`[UnmanagedCallersOnly(EntryPoint = "InitializeUnmanaged")]`），在 Godot 加载 `sts2.dll` 前完成托管钩子初始化。
 2. **`StartupHook.Initialize()`**（位于全局命名空间，仅依赖 BCL 以确保在 `sts2.dll` / `0Harmony.dll` 加载前安全 JIT）：
    - 注册 `AssemblyLoadContext.Default.Resolving` 共享 Godot 主上下文中已加载的程序集；
@@ -70,7 +70,7 @@ flowchart TD
    - 跳过 `SentryService.Initialize` 并将 `PrefsSave.UploadData` getter 返回 `false`；
    - 拦截 `OsDebugInfo.LogSystemInfo` 与 `OsDebugInfo.GetSystemInfoString`，防止在 macOS 上调用 Windows Vortice/DXGI 导致崩溃；
    - 当 `STS2_BRIDGE_MODS_DIR` 存在时，在 `ModManager.Initialize` 后追加扫描受管 Mod 目录并去重加载；
-   - 不包含任何绕过平台所有权验证或 DRM 保护的补丁。
+   - 默认、本地 Steamworks 与 SteamKit2 正式模式下不包含任何绕过平台所有权验证或 DRM 保护的补丁；唯一例外是测试模式：仅当启动器设置 `STS2_BRIDGE_SKIP_STEAM_VERIFICATION=1`（`SteamAuthMode.testSkipSteamVerification`）时，`TestSteamSkipBridge` 才注册并让 `NGame.InitializePlatform` 直接返回 `true`（玩家名返回测试昵称「测试玩家」），供本地测试已导入游戏副本的桥接与 Mod 加载。此时不部署 `libsteam_api.dylib` / SteamKit2 依赖，Steam 联机、成就与创意工坊不可用；该环境变量在其他模式下由启动器显式清除，不会从父进程继承泄漏。
 4. **渲染驱动切换**：通过 `RenderingDriver`（自动 / Metal / Vulkan / OpenGL3）在非自动模式下向 Godot 传递 `--rendering-driver <value>`。
 
 ---

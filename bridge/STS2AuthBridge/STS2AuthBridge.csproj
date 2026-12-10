@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <AssemblyName>STS2AuthBridge</AssemblyName>
+    <RootNamespace>STS2AuthBridge</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="../Shared/SteamKitSessionClient.cs" Link="Shared/SteamKitSessionClient.cs" />
+    <!-- Runtime LGPL/third-party DLLs are fetched to user Application Support (auth-deps/) rather than bundled in the MIT .app. -->
+    <PackageReference Include="SteamKit2" Version="3.4.0" ExcludeAssets="runtime" />
+  </ItemGroup>
+</Project>

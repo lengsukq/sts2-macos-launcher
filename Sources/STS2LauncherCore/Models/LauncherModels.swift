@@ -113,6 +113,77 @@ public enum RenderingDriver: String, Codable, Sendable, CaseIterable, Identifiab
     }
 }
 
+public struct SteamApiDylibInspection: Sendable, Equatable {
+    public let path: String
+    public let exists: Bool
+    public let architectures: [String]
+
+    public init(path: String, exists: Bool, architectures: [String]) {
+        self.path = path
+        self.exists = exists
+        self.architectures = architectures
+    }
+
+    public var hasArm64: Bool {
+        architectures.contains("arm64")
+    }
+}
+
+public enum SteamAuthMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case auto = "auto"
+    case nativeSteamApi = "native_steam_api"
+    case steamKit2 = "steam_kit2"
+    case testSkipSteamVerification = "test_skip_steam_verification"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto:
+            return "自动（优先本地 libsteam_api，否则使用已验证 Steam 账号）"
+        case .nativeSteamApi:
+            return "本地 Steam 客户端 (libsteam_api.dylib)"
+        case .steamKit2:
+            return "启动器内置 Steam 账号验证 (SteamKit2)"
+        case .testSkipSteamVerification:
+            return "测试模式：跳过 Steam 验证（不连接 Steam，仅供本地测试）"
+        }
+    }
+
+    /// Test-only mode: neither a local Steam client nor a verified SteamKit2
+    /// account is required; the in-game bridge short-circuits platform init.
+    public var skipsSteamVerification: Bool {
+        self == .testSkipSteamVerification
+    }
+}
+
+public struct SteamAuthSession: Codable, Sendable, Equatable {
+    public let accountName: String
+    public let steamId: UInt64
+    public let personaName: String
+    public let ownsApp: Bool
+    public let verifiedAt: Date
+
+    public init(
+        accountName: String,
+        steamId: UInt64,
+        personaName: String,
+        ownsApp: Bool,
+        verifiedAt: Date = Date()
+    ) {
+        self.accountName = accountName
+        self.steamId = steamId
+        self.personaName = personaName
+        self.ownsApp = ownsApp
+        self.verifiedAt = verifiedAt
+    }
+
+    public var displayName: String {
+        let trimmed = personaName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? accountName : trimmed
+    }
+}
+
 public struct BridgeComponentState: Codable, Sendable, Equatable, Identifiable {
     public let name: String
     public let isReady: Bool
@@ -154,6 +225,9 @@ public struct BridgeRuntimeInfo: Codable, Sendable, Equatable {
     public let sentryDepDylibPath: String?
     public let steamApiDylibPath: String?
     public let bridgeDllPath: String?
+    public let authBridgeDllPath: String?
+    public let dotnetRunnerPath: String?
+    public let authDepsDllPaths: [String]
     public let components: [BridgeComponentState]
 
     public init(
@@ -173,6 +247,9 @@ public struct BridgeRuntimeInfo: Codable, Sendable, Equatable {
         sentryDepDylibPath: String?,
         steamApiDylibPath: String? = nil,
         bridgeDllPath: String?,
+        authBridgeDllPath: String? = nil,
+        dotnetRunnerPath: String? = nil,
+        authDepsDllPaths: [String] = [],
         components: [BridgeComponentState]
     ) {
         self.rootPath = rootPath
@@ -191,7 +268,62 @@ public struct BridgeRuntimeInfo: Codable, Sendable, Equatable {
         self.sentryDepDylibPath = sentryDepDylibPath
         self.steamApiDylibPath = steamApiDylibPath
         self.bridgeDllPath = bridgeDllPath
+        self.authBridgeDllPath = authBridgeDllPath
+        self.dotnetRunnerPath = dotnetRunnerPath
+        self.authDepsDllPaths = authDepsDllPaths
         self.components = components
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case rootPath
+        case godotVersion
+        case dotnetVersion
+        case spineVersion
+        case fmodVersion
+        case fmodMode
+        case godotTemplateAppPath
+        case dotnetRuntimeDirPath
+        case godotSharpDllPath
+        case spineFrameworkPath
+        case fmodFrameworkPath
+        case fmodDylibPaths
+        case sentryStubDylibPath
+        case sentryDepDylibPath
+        case steamApiDylibPath
+        case bridgeDllPath
+        case authBridgeDllPath
+        case dotnetRunnerPath
+        case authDepsDllPaths
+        case components
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.rootPath = try container.decode(String.self, forKey: .rootPath)
+        self.godotVersion = try container.decode(String.self, forKey: .godotVersion)
+        self.dotnetVersion = try container.decode(String.self, forKey: .dotnetVersion)
+        self.spineVersion = try container.decode(String.self, forKey: .spineVersion)
+        self.fmodVersion = try container.decode(String.self, forKey: .fmodVersion)
+        self.fmodMode = try container.decode(String.self, forKey: .fmodMode)
+        self.godotTemplateAppPath = try container.decode(String.self, forKey: .godotTemplateAppPath)
+        self.dotnetRuntimeDirPath = try container.decode(String.self, forKey: .dotnetRuntimeDirPath)
+        self.godotSharpDllPath = try container.decode(String.self, forKey: .godotSharpDllPath)
+        self.spineFrameworkPath = try container.decodeIfPresent(String.self, forKey: .spineFrameworkPath)
+        self.fmodFrameworkPath = try container.decodeIfPresent(String.self, forKey: .fmodFrameworkPath)
+        self.fmodDylibPaths = try container.decodeIfPresent([String].self, forKey: .fmodDylibPaths) ?? []
+        self.sentryStubDylibPath = try container.decodeIfPresent(String.self, forKey: .sentryStubDylibPath)
+        self.sentryDepDylibPath = try container.decodeIfPresent(String.self, forKey: .sentryDepDylibPath)
+        self.steamApiDylibPath = try container.decodeIfPresent(String.self, forKey: .steamApiDylibPath)
+        self.bridgeDllPath = try container.decodeIfPresent(String.self, forKey: .bridgeDllPath)
+        self.authBridgeDllPath = try container.decodeIfPresent(String.self, forKey: .authBridgeDllPath)
+        self.dotnetRunnerPath = try container.decodeIfPresent(String.self, forKey: .dotnetRunnerPath)
+        self.authDepsDllPaths = try container.decodeIfPresent([String].self, forKey: .authDepsDllPaths) ?? []
+        self.components = try container.decodeIfPresent([BridgeComponentState].self, forKey: .components) ?? []
+    }
+
+    public var hasSteamKitDeps: Bool {
+        let present = Set(authDepsDllPaths.map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() })
+        return GameConstants.steamKitAuthRequiredDlls.allSatisfy { present.contains($0.lowercased()) }
     }
 
     public var isLaunchReady: Bool {
@@ -220,6 +352,8 @@ public struct LaunchConfiguration: Codable, Sendable, Equatable {
     public var payloads: [WindowsPayloadInfo]
     public var bridgeRuntimeCustomPath: String?
     public var customSteamApiDylibPath: String?
+    public var steamAuthMode: SteamAuthMode
+    public var steamAccount: SteamAuthSession?
     public var renderingDriver: RenderingDriver
     public var enableMods: Bool
     public var modDeployTarget: ModDeployTarget
@@ -235,6 +369,8 @@ public struct LaunchConfiguration: Codable, Sendable, Equatable {
         payloads: [WindowsPayloadInfo] = [],
         bridgeRuntimeCustomPath: String? = nil,
         customSteamApiDylibPath: String? = nil,
+        steamAuthMode: SteamAuthMode = .auto,
+        steamAccount: SteamAuthSession? = nil,
         renderingDriver: RenderingDriver = .auto,
         enableMods: Bool = true,
         modDeployTarget: ModDeployTarget = .both,
@@ -249,6 +385,8 @@ public struct LaunchConfiguration: Codable, Sendable, Equatable {
         self.payloads = payloads
         self.bridgeRuntimeCustomPath = bridgeRuntimeCustomPath
         self.customSteamApiDylibPath = customSteamApiDylibPath
+        self.steamAuthMode = steamAuthMode
+        self.steamAccount = steamAccount
         self.renderingDriver = renderingDriver
         self.enableMods = enableMods
         self.modDeployTarget = modDeployTarget
@@ -265,6 +403,8 @@ public struct LaunchConfiguration: Codable, Sendable, Equatable {
         case payloads
         case bridgeRuntimeCustomPath
         case customSteamApiDylibPath
+        case steamAuthMode
+        case steamAccount
         case renderingDriver
         case enableMods
         case modDeployTarget
@@ -282,6 +422,8 @@ public struct LaunchConfiguration: Codable, Sendable, Equatable {
         self.payloads = try container.decodeIfPresent([WindowsPayloadInfo].self, forKey: .payloads) ?? []
         self.bridgeRuntimeCustomPath = try container.decodeIfPresent(String.self, forKey: .bridgeRuntimeCustomPath)
         self.customSteamApiDylibPath = try container.decodeIfPresent(String.self, forKey: .customSteamApiDylibPath)
+        self.steamAuthMode = try container.decodeIfPresent(SteamAuthMode.self, forKey: .steamAuthMode) ?? .auto
+        self.steamAccount = try container.decodeIfPresent(SteamAuthSession.self, forKey: .steamAccount)
         self.renderingDriver = try container.decodeIfPresent(RenderingDriver.self, forKey: .renderingDriver) ?? .auto
         self.enableMods = try container.decodeIfPresent(Bool.self, forKey: .enableMods) ?? true
         self.modDeployTarget = try container.decodeIfPresent(ModDeployTarget.self, forKey: .modDeployTarget) ?? .both
@@ -329,6 +471,8 @@ public struct StagingReport: Codable, Sendable, Equatable {
     public let wroteSteamAppID: Bool
     public let didAdHocSign: Bool
     public let steamApiLinked: Bool
+    public let steamKitAuthEnabled: Bool
+    public let steamVerificationSkipped: Bool
     public let bridgeDllInjected: Bool
     public let fmodMode: String
     public let warnings: [String]
@@ -346,6 +490,8 @@ public struct StagingReport: Codable, Sendable, Equatable {
         wroteSteamAppID: Bool,
         didAdHocSign: Bool,
         steamApiLinked: Bool = false,
+        steamKitAuthEnabled: Bool = false,
+        steamVerificationSkipped: Bool = false,
         bridgeDllInjected: Bool = false,
         fmodMode: String = "unknown",
         warnings: [String],
@@ -362,6 +508,8 @@ public struct StagingReport: Codable, Sendable, Equatable {
         self.wroteSteamAppID = wroteSteamAppID
         self.didAdHocSign = didAdHocSign
         self.steamApiLinked = steamApiLinked
+        self.steamKitAuthEnabled = steamKitAuthEnabled
+        self.steamVerificationSkipped = steamVerificationSkipped
         self.bridgeDllInjected = bridgeDllInjected
         self.fmodMode = fmodMode
         self.warnings = warnings
@@ -380,6 +528,8 @@ public struct StagingReport: Codable, Sendable, Equatable {
         case wroteSteamAppID
         case didAdHocSign
         case steamApiLinked
+        case steamKitAuthEnabled
+        case steamVerificationSkipped
         case bridgeDllInjected
         case fmodMode
         case warnings
@@ -399,6 +549,8 @@ public struct StagingReport: Codable, Sendable, Equatable {
         self.wroteSteamAppID = try container.decode(Bool.self, forKey: .wroteSteamAppID)
         self.didAdHocSign = try container.decode(Bool.self, forKey: .didAdHocSign)
         self.steamApiLinked = try container.decodeIfPresent(Bool.self, forKey: .steamApiLinked) ?? false
+        self.steamKitAuthEnabled = try container.decodeIfPresent(Bool.self, forKey: .steamKitAuthEnabled) ?? false
+        self.steamVerificationSkipped = try container.decodeIfPresent(Bool.self, forKey: .steamVerificationSkipped) ?? false
         self.bridgeDllInjected = try container.decodeIfPresent(Bool.self, forKey: .bridgeDllInjected) ?? false
         self.fmodMode = try container.decodeIfPresent(String.self, forKey: .fmodMode) ?? "unknown"
         self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []

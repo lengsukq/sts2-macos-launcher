@@ -11,8 +11,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="../Shared/SteamKitSessionClient.cs" Link="Shared/SteamKitSessionClient.cs" />
     <!-- Pure MIT compile-time packages; runtime assemblies are resolved from the staged game runtime. -->
     <PackageReference Include="GodotSharp" Version="4.5.1" ExcludeAssets="runtime" />
     <PackageReference Include="Lib.Harmony" Version="2.4.2" ExcludeAssets="runtime" />
+    <PackageReference Include="SteamKit2" Version="3.4.0" ExcludeAssets="runtime" />
   </ItemGroup>
 </Project>

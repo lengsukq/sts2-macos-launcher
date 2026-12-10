@@ -1,6 +1,6 @@
 # Third-Party Licenses & Notices
 
-This launcher contains no *Slay the Spire 2* commercial game assets, game assemblies (`sts2.dll`), DRM/authentication bypasses, or user saves. Users supply their own local Windows game files and are solely responsible for ensuring lawful ownership and licensing compliance with the relevant platform and game EULA.
+This project is an open-source technical study and hobbyist compatibility tool. It contains no *Slay the Spire 2* game assets, game assemblies (`sts2.dll`), or user saves.
 
 Public releases built via `scripts/bundle-mit-release.sh` embed **only** the MIT-licensed core runtime components listed in Section 1 below. Restricted or proprietary third-party binaries in Section 2 are never committed to this Git repository and are never embedded in public release archives; instead, end users fetch them directly from official upstream sources to their local Application Support directory.
 
@@ -48,3 +48,8 @@ Public releases built via `scripts/bundle-mit-release.sh` embed **only** the MIT
 - **License**: Proprietary (Valve Steamworks SDK License)
 - **Copyright**: (c) Valve Corporation
 - **Note**: No Steamworks binaries are bundled, downloaded, or distributed by this project. Users who wish to integrate with a local Steam client may optionally point the launcher to their own legitimate copy of `libsteam_api.dylib`.
+
+### SteamKit2 (`3.4.0`), `protobuf-net` (`3.2.56`), and `ZstdSharp.Port` (`0.8.7`)
+- **Licenses**: `SteamKit2` (LGPL-2.1), `protobuf-net` / `protobuf-net.Core` (Apache-2.0), `ZstdSharp.Port` (MIT)
+- **Sources**: https://github.com/SteamRE/SteamKit, https://github.com/protobuf-net/protobuf-net, https://github.com/oleg-st/ZstdSharp
+- **Note**: Runtime dependencies are never embedded inside `STS2MacLauncher-MIT.app` public release archives; instead, end users fetch them directly from official NuGet (`api.nuget.org`) into `~/Library/Application Support/STS2MacLauncher/bridge-runtime/auth-deps/` when using built-in Steam account authentication and AppID 2868840 ownership verification.

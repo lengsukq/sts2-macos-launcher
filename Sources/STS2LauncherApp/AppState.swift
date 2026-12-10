@@ -59,16 +59,32 @@ public final class AppState {
     public var statusBanner: String?
     public var activeError: LauncherError?
 
+    public var isShowingSteamLoginSheet: Bool = false
+    public var isDownloadingAuthDeps: Bool = false
+    public var authDepsDownloadFraction: Double = 0
+    public var authDepsDownloadStatusText: String?
+    public var isSteamAuthInProgress: Bool = false
+    public var steamAuthStatusText: String?
+    public var steamQrChallengeURL: URL?
+    public var steamTwoFactorPrompt: SteamTwoFactorPrompt?
+    public var steamMobileConfirmMessage: String?
+    public var steamAuthErrorText: String?
+    public var isVerifyingSteamOwnership: Bool = false
+
     public let paths: LauncherPaths
     private let configStore: ConfigStore
     private let windowsInspector = WindowsPayloadInspector()
     private let bridgeInspector = BridgeRuntimeInspector()
     private let extensionDownloader = BridgeExtensionDownloader()
+    private let steamAuthService = SteamAuthService()
+    private let steamKeychain = SteamKeychainStore()
     private let stager = RuntimeStager()
     private let modRepository: ModRepository
     private let saveManager: SaveManager
     private let diagnostics = CrashDiagnostics()
     private let processRunner = GameProcessRunner()
+    private var activeSteamAuthHandle: SteamAuthSessionHandle?
+    private var activeSteamAuthTask: Task<Void, Never>?
 
     public init(paths: LauncherPaths = LauncherPaths()) {
         self.paths = paths
@@ -147,6 +163,60 @@ public final class AppState {
             && !isBuildingBridgeRuntime
             && !isStaging
             && !isGameRunning
+    }
+
+    public var hasNativeSteamApiReady: Bool {
+        let candidates = [configuration.customSteamApiDylibPath, bridgeRuntime?.steamApiDylibPath]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return candidates.contains { path in
+            let inspection = BridgeRuntimeInspector.inspectSteamApiDylib(atPath: path)
+            return inspection.exists && inspection.hasArm64
+        }
+    }
+
+    public var isSteamKitAuthReady: Bool {
+        guard let account = configuration.steamAccount,
+              account.ownsApp,
+              bridgeRuntime?.hasSteamKitDeps == true else {
+            return false
+        }
+        return steamKeychain.load(accountName: account.accountName) != nil
+    }
+
+    public var isSteamReady: Bool {
+        switch configuration.steamAuthMode {
+        case .auto:
+            return hasNativeSteamApiReady || isSteamKitAuthReady
+        case .nativeSteamApi:
+            return hasNativeSteamApiReady
+        case .steamKit2:
+            return isSteamKitAuthReady
+        case .testSkipSteamVerification:
+            // Test-only mode needs no Steam client, account, or SteamKit2 deps.
+            return true
+        }
+    }
+
+    private var steamAuthModeBeforeTestSkip: SteamAuthMode = .auto
+
+    /// Dashboard shortcut for the test-only skip mode; turning it off restores
+    /// the auth mode that was active before it was enabled (fallback `.auto`).
+    public func setTestSkipSteamVerificationEnabled(_ enabled: Bool) {
+        if enabled {
+            guard !configuration.steamAuthMode.skipsSteamVerification else { return }
+            steamAuthModeBeforeTestSkip = configuration.steamAuthMode
+            configuration.steamAuthMode = .testSkipSteamVerification
+            persistConfiguration()
+            statusBanner = "已开启测试模式：跳过 Steam 验证（不连接 Steam、不验证账号，仅供本地测试），可直接点击“启动游戏”。"
+        } else {
+            guard configuration.steamAuthMode.skipsSteamVerification else { return }
+            configuration.steamAuthMode = steamAuthModeBeforeTestSkip.skipsSteamVerification
+                ? .auto
+                : steamAuthModeBeforeTestSkip
+            persistConfiguration()
+            statusBanner = "已关闭测试模式，Steam 认证方式恢复为「\(configuration.steamAuthMode.displayName)」。"
+        }
     }
 
     public func reloadAll() {
@@ -560,7 +630,16 @@ public final class AppState {
                 self.isStaging = false
                 self.isGameRunning = true
                 self.statusBanner = "合成完成，游戏运行中…"
-                let steamLabel = report.steamApiLinked ? "Steamworks 已链接" : "Steamworks 未配置"
+                let steamLabel: String
+                if report.steamVerificationSkipped {
+                    steamLabel = "测试模式：已跳过 Steam 验证"
+                } else if report.steamApiLinked {
+                    steamLabel = "Steamworks 已链接"
+                } else if report.steamKitAuthEnabled {
+                    steamLabel = "SteamKit2 实时验证"
+                } else {
+                    steamLabel = "Steam 未配置"
+                }
                 let bridgeLabel = report.bridgeDllInjected ? "STS2MacBridge 已注入" : "STS2MacBridge 未注入"
                 let fmodLabel = BridgeDisplayFormatter.fmodModeLabel(report.fmodMode)
                 self.appendLog(LogEntry(
@@ -568,6 +647,13 @@ public final class AppState {
                     level: .info,
                     message: "桥接沙盒合成完成：覆写 \(report.copiedManagedDlls.joined(separator: ", "))，\(bridgeLabel)，\(steamLabel)，FMOD \(fmodLabel)，部署 \(report.deployedModIDs.count) 个 Mod。"
                 ))
+                if report.steamVerificationSkipped {
+                    self.appendLog(LogEntry(
+                        source: .launcher,
+                        level: .warning,
+                        message: "测试模式：本次启动未连接 Steam、未验证账号拥有权，Steam 联机/成就/创意工坊等功能不可用；此模式仅供本地测试桥接与 Mod 加载。"
+                    ))
+                }
 
                 let batcher = PendingLogBatcher { batch in
                     self.appendLogBatch(batch)
@@ -615,6 +701,241 @@ public final class AppState {
         logs.removeAll()
         diagnosticFindings.removeAll()
         lastExitCode = nil
+    }
+
+    public func openSteamLoginSheet() {
+        steamAuthErrorText = nil
+        isShowingSteamLoginSheet = true
+    }
+
+    @discardableResult
+    public func ensureSteamAuthDepsReady() async -> Bool {
+        refreshBridgeRuntime()
+        if bridgeRuntime?.hasSteamKitDeps == true {
+            return true
+        }
+        guard !isDownloadingAuthDeps else { return false }
+
+        let targetPaths = self.paths
+        let customRoot = self.normalizedCustomBridgePath
+        let downloader = self.extensionDownloader
+
+        isDownloadingAuthDeps = true
+        authDepsDownloadFraction = 0.05
+        authDepsDownloadStatusText = "正在从 NuGet 获取 SteamKit2 认证组件…"
+
+        do {
+            _ = try await Task.detached(priority: .userInitiated) {
+                try await downloader.downloadAndInstallAuthDependencies(
+                    into: targetPaths,
+                    customRootPath: customRoot
+                ) { progress in
+                    Task { @MainActor in
+                        self.authDepsDownloadFraction = progress.fractionCompleted
+                        self.authDepsDownloadStatusText = progress.detail
+                    }
+                }
+            }.value
+            isDownloadingAuthDeps = false
+            authDepsDownloadFraction = 1.0
+            authDepsDownloadStatusText = nil
+            refreshBridgeRuntime()
+            return bridgeRuntime?.hasSteamKitDeps == true
+        } catch {
+            isDownloadingAuthDeps = false
+            authDepsDownloadFraction = 0
+            authDepsDownloadStatusText = nil
+            steamAuthErrorText = error.localizedDescription
+            presentError(error)
+            return false
+        }
+    }
+
+    public func downloadSteamAuthDeps() {
+        Task {
+            let ok = await ensureSteamAuthDepsReady()
+            if ok {
+                statusBanner = "SteamKit2 认证组件已安装就绪。"
+            }
+        }
+    }
+
+    public func startSteamQrLogin() {
+        cancelSteamLogin()
+        resetSteamLoginFlowUI()
+
+        activeSteamAuthTask = Task {
+            let ready = await ensureSteamAuthDepsReady()
+            guard ready, let runtime = self.bridgeRuntime else {
+                self.isSteamAuthInProgress = false
+                return
+            }
+
+            let handle = SteamAuthSessionHandle()
+            self.activeSteamAuthHandle = handle
+            self.isSteamAuthInProgress = true
+            self.steamAuthStatusText = "正在连接 Steam 服务器请求二维码…"
+
+            let stream = self.steamAuthService.startQRLogin(bridgeRuntime: runtime, handle: handle)
+            await self.consumeSteamAuthStream(stream)
+        }
+    }
+
+    public func startSteamCredentialsLogin(username: String, password: String) {
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedUser.isEmpty, !password.isEmpty else {
+            steamAuthErrorText = "请输入 Steam 用户名和密码。"
+            return
+        }
+
+        cancelSteamLogin()
+        resetSteamLoginFlowUI()
+
+        let existingGuardData = steamKeychain.load(accountName: trimmedUser)?.guardData
+
+        activeSteamAuthTask = Task {
+            let ready = await ensureSteamAuthDepsReady()
+            guard ready, let runtime = self.bridgeRuntime else {
+                self.isSteamAuthInProgress = false
+                return
+            }
+
+            let handle = SteamAuthSessionHandle()
+            self.activeSteamAuthHandle = handle
+            self.isSteamAuthInProgress = true
+            self.steamAuthStatusText = "正在连接 Steam 验证账号…"
+
+            let stream = self.steamAuthService.startCredentialsLogin(
+                username: trimmedUser,
+                password: password,
+                guardData: existingGuardData,
+                bridgeRuntime: runtime,
+                handle: handle
+            )
+            await self.consumeSteamAuthStream(stream)
+        }
+    }
+
+    public func submitSteamTwoFactorCode(_ code: String) {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        steamTwoFactorPrompt = nil
+        steamAuthStatusText = "正在提交验证码到 Steam…"
+        activeSteamAuthHandle?.submitTwoFactorCode(trimmed)
+    }
+
+    public func cancelSteamLogin() {
+        activeSteamAuthHandle?.cancel()
+        activeSteamAuthHandle = nil
+        activeSteamAuthTask?.cancel()
+        activeSteamAuthTask = nil
+        isSteamAuthInProgress = false
+    }
+
+    public func verifySteamAccountOwnership() {
+        guard !isVerifyingSteamOwnership,
+              let account = configuration.steamAccount,
+              let secrets = steamKeychain.load(accountName: account.accountName) else {
+            openSteamLoginSheet()
+            return
+        }
+
+        isVerifyingSteamOwnership = true
+        statusBanner = "正在向 Steam 校验 \(account.displayName) 的《杀戮尖塔2》拥有权…"
+        let service = self.steamAuthService
+
+        Task {
+            do {
+                let ready = await ensureSteamAuthDepsReady()
+                guard ready, let runtime = self.bridgeRuntime else {
+                    self.isVerifyingSteamOwnership = false
+                    self.statusBanner = nil
+                    return
+                }
+                let updated = try await Task.detached(priority: .userInitiated) {
+                    try await service.verifyOwnership(credentials: secrets, bridgeRuntime: runtime)
+                }.value
+
+                self.configuration.steamAccount = updated
+                self.persistConfiguration()
+                self.isVerifyingSteamOwnership = false
+                self.statusBanner = updated.ownsApp
+                    ? "已通过 Steam 校验：\(updated.displayName) 拥有《杀戮尖塔2》(AppID \(GameConstants.steamAppID))。"
+                    : "Steam 账号 \(updated.displayName) 未检测到 AppID \(GameConstants.steamAppID) 拥有权。"
+            } catch {
+                self.isVerifyingSteamOwnership = false
+                self.statusBanner = nil
+                self.presentError(error)
+            }
+        }
+    }
+
+    public func signOutSteamAccount() {
+        if let account = configuration.steamAccount {
+            steamKeychain.delete(accountName: account.accountName)
+        }
+        configuration.steamAccount = nil
+        persistConfiguration()
+        statusBanner = "已退出 Steam 账号并清除钥匙串中的凭据。"
+    }
+
+    private func resetSteamLoginFlowUI() {
+        steamAuthErrorText = nil
+        steamQrChallengeURL = nil
+        steamTwoFactorPrompt = nil
+        steamMobileConfirmMessage = nil
+        steamAuthStatusText = nil
+    }
+
+    private func consumeSteamAuthStream(_ stream: AsyncThrowingStream<SteamAuthEvent, Error>) async {
+        do {
+            for try await event in stream {
+                switch event {
+                case let .status(_, message):
+                    self.steamAuthStatusText = message
+                case let .qrChallenge(url):
+                    self.steamQrChallengeURL = url
+                case let .twoFactorRequired(prompt):
+                    self.steamTwoFactorPrompt = prompt
+                    self.steamAuthStatusText = prompt.kind == .email
+                        ? "请输入发送到 Steam 绑定邮箱的验证码。"
+                        : "请输入 Steam 手机令牌动态验证码。"
+                case let .mobileConfirmationRequired(message):
+                    self.steamTwoFactorPrompt = nil
+                    self.steamMobileConfirmMessage = message
+                    self.steamAuthStatusText = message
+                case let .completed(session, secrets):
+                    try self.steamKeychain.save(secrets)
+                    self.configuration.steamAccount = session
+                    self.persistConfiguration()
+                    self.isSteamAuthInProgress = false
+                    self.activeSteamAuthHandle = nil
+                    self.activeSteamAuthTask = nil
+                    self.steamQrChallengeURL = nil
+                    self.steamTwoFactorPrompt = nil
+                    self.steamMobileConfirmMessage = nil
+
+                    if session.ownsApp {
+                        self.statusBanner = "Steam 登录与正版验证成功：\(session.displayName)（AppID \(GameConstants.steamAppID) 已授权）"
+                        self.isShowingSteamLoginSheet = false
+                    } else {
+                        self.steamAuthErrorText = "已登录 Steam 账号 \(session.accountName)，但未检测到《杀戮尖塔2》(AppID \(GameConstants.steamAppID)) 的购买或家庭共享授权。"
+                    }
+                }
+            }
+            self.isSteamAuthInProgress = false
+            self.activeSteamAuthHandle = nil
+            self.activeSteamAuthTask = nil
+        } catch is CancellationError {
+            self.isSteamAuthInProgress = false
+            self.activeSteamAuthHandle = nil
+            self.activeSteamAuthTask = nil
+        } catch {
+            self.isSteamAuthInProgress = false
+            self.activeSteamAuthHandle = nil
+            self.activeSteamAuthTask = nil
+            self.steamAuthErrorText = error.localizedDescription
+        }
     }
 
     public func revealInFinder(_ url: URL) {
